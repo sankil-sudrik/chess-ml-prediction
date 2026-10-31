@@ -46,6 +46,7 @@ env/
 *.zip
 *.csv
 *.parquet
+*.npz
 *.h5
 *.sqlite3
 
