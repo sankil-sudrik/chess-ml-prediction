@@ -45,6 +45,7 @@ env/
 *.tar
 *.zip
 *.csv
+!experiments/experiment_log.csv
 *.parquet
 *.npz
 *.h5

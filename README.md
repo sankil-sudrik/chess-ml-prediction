@@ -10,9 +10,11 @@ An incremental machine learning project to model chess outcomes, rating-conditio
 2. **Move Prediction:** Predict likely legal moves conditioned on player rating tiers from historical rated games.
 3. **Playable Web Interface:** Deliver a responsive, two-player chess interface with live ML evaluations and move recommendations.
 
-> **Current Status:** Foundation and validated data pipeline stages are completed. PGN validation, 8×8×18 board tensor encoding, 4192 promotion-aware move action mapping, leakage-safe whole-game dataset splitting, memory-conscious compressed serialization (NPZ/CSV), and CLI workflows are active and covered by 19 unit tests.
+> **Current Status:**
+> - Data pipeline (board tensor encoding, move action mapping, leakage-safe dataset splitting, NPZ/CSV serialization) is fully implemented and tested.
+> - Outcome model architecture (`ChessOutcomeCNN`), reproducible training pipeline (`src/models/train_outcome.py`), experiment logging, and a Kaggle GPU training notebook (`notebooks/kaggle_outcome_model_training.ipynb`) have been established and tested with synthetic fixtures.
 >
-> **Important Note:** Machine learning model training, baseline evaluation, validation-based model selection, and web application development have **not** started yet.
+> **Important Note:** Real-dataset model training, baseline evaluation benchmarks, and web application development have **not** started yet. Run 0 recorded in `experiments/` is a synthetic pipeline validation run only, not a predictive accuracy result.
 
 ---
 
@@ -26,19 +28,28 @@ chess-ml-predictor/
 ├── data/                    # (Ignored in Git) Local dataset storage
 │   ├── raw/                 # Local raw PGN files / downloads
 │   └── processed/           # Processed NPZ position tensors & CSV move datasets
-├── notebooks/               # Exploratory data analysis and experiments
+├── experiments/             # Experiment logs, configs, and training curves
+│   ├── README.md            # Experiment log details and Run 0 record
+│   └── experiment_log.csv   # Structured tabular log of training runs
+├── notebooks/               # Exploratory notebooks & GPU training guides
+│   └── kaggle_outcome_model_training.ipynb # Kaggle GPU training notebook
 ├── src/
 │   ├── __init__.py
-│   └── data/
+│   ├── data/
+│   │   ├── __init__.py
+│   │   ├── inspect_pgn.py   # CLI tool to inspect and validate PGN headers & moves
+│   │   ├── board_encoder.py # 8x8x18 uint8 tensor & 4192 promotion-aware move encoder
+│   │   └── build_dataset.py # Game filter, move deduplication, split & serialization CLI
+│   └── models/
 │       ├── __init__.py
-│       ├── inspect_pgn.py   # CLI tool to inspect and validate PGN headers & moves
-│       ├── board_encoder.py # 8x8x18 uint8 tensor & 4192 promotion-aware move encoder
-│       └── build_dataset.py # Game filter, move deduplication, split & serialization CLI
+│       ├── outcome_model.py # ChessOutcomeCNN PyTorch neural network
+│       └── train_outcome.py # Reproducible training script with validation tracking
 └── tests/
     ├── __init__.py
     ├── test_inspect_pgn.py  # Tests for PGN inspector tool
     ├── test_board_encoder.py# Tests for 8x8x18 tensor & move action reversible mappings
-    └── test_build_dataset.py# Tests for deduplication, ratings, labels, splits & serialization
+    ├── test_build_dataset.py# Tests for deduplication, ratings, labels, splits & serialization
+    └── test_outcome_model.py# Tests for CNN shapes, probabilities, dataset loading & test isolation
 ```
 
 ---
@@ -74,80 +85,53 @@ This structure guarantees 100% reversible, collision-free move encoding for ever
 
 ---
 
-## Getting Started
+## Outcome Model Architecture (`src/models/outcome_model.py`)
 
-### 1. Prerequisites
-* Windows 10/11 (or Linux/macOS)
-* Python 3.11+
-* Git
-
-### 2. Environment Setup
-
-Create and activate a virtual environment:
-
-```powershell
-# Create virtual environment
-python -m venv .venv
-
-# Activate on Windows PowerShell
-.\.venv\Scripts\Activate.ps1
-```
-
-Install dependencies:
-
-```powershell
-pip install -r requirements.txt
-```
-
-Verify the environment:
-
-```powershell
-.\.venv\Scripts\python.exe verify_env.py
-```
+`ChessOutcomeCNN` is a compact residual convolutional neural network designed for predicting chess position outcomes:
+* **Input Shape:** `(Batch, 18, 8, 8)` float32 planar bitboards.
+* **Backbone:** Initial $3 \times 3$ convolution stem (64 filters) followed by 3 residual `ConvBlock` modules with batch normalization and ReLU activations.
+* **Value Head:** $1 \times 1$ convolution reducing features to 32 channels, flattened into a dense hidden layer (128 units, dropout $p=0.2$) and outputting 3 raw class logits:
+  * Class 0: Black win
+  * Class 1: Draw
+  * Class 2: White win
+* **Loss Function:** PyTorch `nn.CrossEntropyLoss` (multinomial logistic loss).
+* **Optimizer:** AdamW with configurable learning rate and weight decay.
 
 ---
 
-## Data Pipeline CLI Workflows
+## Local & Kaggle Training Workflows
 
-### 1. Inspect a PGN File
-Inspect game counts, rating statistics, result distributions, and detect malformed records before preprocessing:
-
-```powershell
-# Basic summary of a PGN file
-.\.venv\Scripts\python.exe src/data/inspect_pgn.py <path_to_pgn_file>
-
-# Verbose output with move plies and turn details
-.\.venv\Scripts\python.exe src/data/inspect_pgn.py <path_to_pgn_file> -v
-```
-
-### 2. Build and Serialize Processed Datasets
-Process a local PGN file (such as a local Lichess monthly extract) into train/val/test splits:
+### 1. Local Training Command
+Once preprocessed datasets are generated (`train_positions.npz` and `val_positions.npz`):
 
 ```powershell
-.\.venv\Scripts\python.exe src/data/build_dataset.py <path_to_pgn_file> --output-dir data/processed --min-plies 10
+.\.venv\Scripts\python.exe src/models/train_outcome.py `
+    --train-data data/processed/train_positions.npz `
+    --val-data data/processed/val_positions.npz `
+    --output-dir experiments/run_01_outcome_cnn `
+    --epochs 10 `
+    --batch-size 64 `
+    --lr 0.001 `
+    --seed 42
 ```
 
-#### CLI Options:
-* `--output-dir`, `-o`: Directory to save processed splits (default: `data/processed`).
-* `--min-plies`: Minimum half-moves required per game (default: `10`).
-* `--sample-stride`: Subsample stride for position evaluation (default: `1`, every ply).
-* `--max-games`, `-n`: Optional limit on number of games to read.
-* `--min-rating`: Optional minimum Elo filter for both players (disabled by default).
-* `--max-rating-gap`: Optional maximum Elo difference between players (disabled by default).
+The script automatically selects GPU if CUDA is available, or falls back to CPU.
+Generated artifacts in the output directory:
+* `best_model.pt` — Best model checkpoint (saved on lowest validation loss).
+* `config.json` — Hyperparameters, seed, and data paths.
+* `metrics.csv` — Epoch-by-epoch loss, accuracy, and log loss.
+* `training_curve.png` — Plot of train vs. validation loss and accuracy.
+* `notes.md` — Execution narrative and timestamp.
 
-#### Serialized Output Format:
-For each split (`train`, `val`, `test`), the pipeline outputs:
-1. **`<split>_positions.npz` (Compressed NumPy Archive):**
-   * `tensors`: `(N, 8, 8, 18)` array of `uint8` planar bitboards.
-   * `outcomes`: `(N,)` array of `int8` target labels (`0`, `1`, `2`).
-   * `turns`: `(N,)` array of `int8` side to move (`1` = White, `0` = Black).
-   * `white_elos`: `(N,)` array of `int16` White player ratings.
-   * `black_elos`: `(N,)` array of `int16` Black player ratings.
-   * `plies`: `(N,)` array of `int16` half-move indices.
-   * `game_ids`: `(N,)` array of unique game IDs.
-   * `fens`: `(N,)` array of board FEN strings for debugging.
-2. **`<split>_moves.csv` (Move Records DataFrame):**
-   * Columns: `game_id`, `ply`, `turn`, `moving_player_elo`, `move_uci`, `move_action_id`, `fen`.
+> **Strict Isolation Guarantee:** The training script never loads, references, or evaluates `test_positions.npz`.
+
+### 2. Kaggle GPU Training Workflow
+To train on Kaggle's free GPU accelerators (NVIDIA T4 x2 or P100):
+1. Open [`notebooks/kaggle_outcome_model_training.ipynb`](file:///c:/Users/Lenovo%207/Downloads/chess-ml-predictor/notebooks/kaggle_outcome_model_training.ipynb) on Kaggle.
+2. In notebook settings, enable **Accelerator -> GPU T4 x2** and **Internet -> On**.
+3. Upload your preprocessed `.npz` dataset as a Kaggle dataset (e.g. `chess-processed-dataset`).
+4. Run the notebook. It clones the GitHub repository, installs dependencies, runs the repository's `train_outcome.py` directly, and outputs plots and metric summaries.
+5. Download the output directory (`experiments/kaggle_outcome_cnn_run/`) and place the lightweight result files (`metrics.csv`, `config.json`, `notes.md`, `training_curve.png`) into `experiments/` in the local repository.
 
 ---
 
@@ -166,4 +150,4 @@ All unit tests use self-contained, synthetic in-memory fixtures. No real dataset
 * **Instantaneous Representation:** The 18-channel board tensor captures position, turn, castling rights, and en-passant square, but does not embed halfmove clock counts or threefold repetition histories.
 * **Rating Normalization:** Move prediction currently tracks raw player Elo (e.g. 1850). Before feeding to neural network embeddings, Elos should be normalized (e.g., standardized or bucketed into rating tiers).
 * **Storage & Memory Consciousness:** Using compressed NPZ archives keeps tensor storage compact without introducing extra heavy C-extension dependencies like PyArrow, making the pipeline easily portable across systems.
-* **Model Training Status:** Neither model architectures, loss functions, baseline benchmarks, nor training routines have been created yet.
+* **Model Training Status:** The model architecture and training scripts are tested and verified on synthetic fixtures. No real-data training or model performance evaluation has been executed yet.
