@@ -5,7 +5,7 @@ Training script for the GRU‑based ``SequenceOutcomeModel``.
 It follows the same conventions as ``src/models/train_outcome.py``:
 * deterministic seeding
 * strict separation of train / validation / test (test never loaded)
-* checkpointing on best validation loss (or highest accuracy)
+* checkpointing on best validation loss (lowest validation loss)
 * logs configuration & metrics to ``output_dir``.
 """
 
@@ -42,28 +42,38 @@ def set_seed(seed: int) -> None:
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-def evaluate(model: nn.Module, loader: DataLoader, device: torch.device) -> Dict[str, Any]:
+def evaluate(model: nn.Module, loader: DataLoader, device: torch.device, criterion: nn.Module) -> Dict[str, Any]:
     model.eval()
     all_preds: List[int] = []
     all_labels: List[int] = []
+    loss_sum = 0.0
+    total_samples = 0
     with torch.no_grad():
         for positions, white_elo, black_elo, label in loader:
             positions = positions.to(device)
             white_elo = white_elo.to(device)
             black_elo = black_elo.to(device)
+            label = label.to(device)
             logits = model(positions, white_elo, black_elo)
+            # compute loss for this batch
+            batch_loss = criterion(logits, label)
+            batch_sz = label.size(0)
+            loss_sum += batch_loss.item() * batch_sz
+            total_samples += batch_sz
             preds = torch.argmax(logits, dim=1).cpu().numpy()
             all_preds.extend(preds)
-            all_labels.extend(label.numpy())
+            all_labels.extend(label.cpu().numpy())
     acc = accuracy_score(all_labels, all_preds)
     macro_f1 = f1_score(all_labels, all_preds, average="macro", zero_division=0)
     per_class_recall = recall_score(all_labels, all_preds, average=None, zero_division=0)
     conf_mat = confusion_matrix(all_labels, all_preds, labels=[0,1,2])
+    avg_loss = loss_sum / total_samples if total_samples > 0 else float('nan')
     return {
         "accuracy": acc,
         "macro_f1": macro_f1,
         "per_class_recall": per_class_recall.tolist(),
         "confusion_matrix": conf_mat.tolist(),
+        "val_loss": avg_loss,
     }
 
 def main() -> None:
@@ -96,9 +106,12 @@ def main() -> None:
     criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
 
-    best_acc = 0.0
+    best_val_loss = float('inf')
+    history: List[Dict[str, Any]] = []
     for epoch in range(1, args.epochs + 1):
         model.train()
+        epoch_loss_sum = 0.0
+        epoch_samples = 0
         for positions, white_elo, black_elo, label in train_loader:
             positions = positions.to(device)
             white_elo = white_elo.to(device)
@@ -107,15 +120,32 @@ def main() -> None:
             optimizer.zero_grad()
             logits = model(positions, white_elo, black_elo)
             loss = criterion(logits, label)
+            batch_sz = label.size(0)
+            epoch_loss_sum += loss.item() * batch_sz
+            epoch_samples += batch_sz
             loss.backward()
             optimizer.step()
+        epoch_train_loss = epoch_loss_sum / epoch_samples if epoch_samples > 0 else float('nan')
         # Validation
-        metrics = evaluate(model, val_loader, device)
-        print(f"Epoch {epoch}/{args.epochs} – val acc {metrics['accuracy']:.4f} macro_f1 {metrics['macro_f1']:.4f}")
-        if metrics["accuracy"] > best_acc:
-            best_acc = metrics["accuracy"]
+        metrics = evaluate(model, val_loader, device, criterion)
+        # add training loss to metrics dict
+        metrics["train_loss"] = epoch_train_loss
+        print(f"Epoch {epoch}/{args.epochs} – train loss {epoch_train_loss:.4f} – val loss {metrics['val_loss']:.4f} – acc {metrics['accuracy']:.4f}")
+        # checkpoint on best validation loss
+        if metrics["val_loss"] < best_val_loss:
+            best_val_loss = metrics["val_loss"]
             ckpt_path = out_dir / "best_checkpoint.pt"
             torch.save({"model_state_dict": model.state_dict(), "epoch": epoch}, ckpt_path)
+        # record history
+        history.append({
+            "epoch": epoch,
+            "train_loss": epoch_train_loss,
+            "val_loss": metrics["val_loss"],
+            "accuracy": metrics["accuracy"],
+            "macro_f1": metrics["macro_f1"],
+            "per_class_recall": metrics["per_class_recall"],
+            "confusion_matrix": metrics["confusion_matrix"],
+        })
     # Save final config & metrics
     config = {
         "model": "SequenceOutcomeModel",
@@ -130,9 +160,12 @@ def main() -> None:
     with open(out_dir / "config.json", "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
     # final evaluation on validation set
-    final_metrics = evaluate(model, val_loader, device)
+    final_metrics = evaluate(model, val_loader, device, criterion)
     with open(out_dir / "metrics.json", "w", encoding="utf-8") as f:
         json.dump(final_metrics, f, indent=2)
+    # Save training history
+    with open(out_dir / "training_history.json", "w", encoding="utf-8") as f:
+        json.dump(history, f, indent=2)
 
 if __name__ == "__main__":
     main()
