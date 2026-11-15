@@ -104,9 +104,10 @@ def main() -> None:
 
     model = SequenceOutcomeModel().to(device)
     criterion = nn.CrossEntropyLoss()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
 
     best_val_loss = float('inf')
+    no_improve_epochs = 0
     history: List[Dict[str, Any]] = []
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -131,11 +132,17 @@ def main() -> None:
         # add training loss to metrics dict
         metrics["train_loss"] = epoch_train_loss
         print(f"Epoch {epoch}/{args.epochs} – train loss {epoch_train_loss:.4f} – val loss {metrics['val_loss']:.4f} – acc {metrics['accuracy']:.4f}")
-        # checkpoint on best validation loss
+        # checkpoint on best validation loss with early stopping
         if metrics["val_loss"] < best_val_loss:
             best_val_loss = metrics["val_loss"]
             ckpt_path = out_dir / "best_checkpoint.pt"
             torch.save({"model_state_dict": model.state_dict(), "epoch": epoch}, ckpt_path)
+            no_improve_epochs = 0
+        else:
+            no_improve_epochs += 1
+            if no_improve_epochs >= 3:
+                print(f"Early stopping at epoch {epoch} (no improvement for {no_improve_epochs} epochs)")
+                break
         # record history
         history.append({
             "epoch": epoch,
