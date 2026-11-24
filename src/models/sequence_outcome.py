@@ -38,7 +38,7 @@ class SequenceOutcomeModel(nn.Module):
         Hidden size of the GRU layer.
     mlp_hidden: int, default 64
         Hidden size of the final MLP head.
-    dropout: float, default 0.2
+    dropout: float, default 0.3
         Dropout applied to the MLP head.
     rating_scale: float, default 1000.0
         Elo values are divided by this constant to keep them in a small range.
@@ -49,7 +49,7 @@ class SequenceOutcomeModel(nn.Module):
         embed_dim: int = 64,
         gru_hidden: int = 128,
         mlp_hidden: int = 64,
-        dropout: float = 0.2,
+        dropout: float = 0.3,
         rating_scale: float = 1000.0,
     ) -> None:
         super().__init__()
