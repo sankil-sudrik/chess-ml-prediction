@@ -24,7 +24,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from src.models.sequence_outcome import SequenceOutcomeModel
-from src.models.sequence_dataset import SequenceDataset
+from src.models.sequence_dataset import SequenceDataset, MultiChunkDataset
 from sklearn.metrics import (
     accuracy_score,
     confusion_matrix,
@@ -76,10 +76,21 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device, criteri
         "val_loss": avg_loss,
     }
 
+def _load_chunk_paths(path_str: str) -> List[pathlib.Path]:
+    """Load chunk paths from a manifest JSON or return single NPZ path."""
+    path = pathlib.Path(path_str)
+    if path.suffix == ".json":
+        import json
+        with open(path, "r") as f:
+            manifest = json.load(f)
+        return [pathlib.Path(p) for p in manifest["chunks"]]
+    return [path]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train SequenceOutcomeModel")
-    parser.add_argument("--train_npz", type=str, required=True, help="Path to train *.npz")
-    parser.add_argument("--val_npz", type=str, required=True, help="Path to validation *.npz")
+    parser.add_argument("--train_npz", type=str, required=True, help="Path to train *.npz or manifest.json")
+    parser.add_argument("--val_npz", type=str, required=True, help="Path to validation *.npz or manifest.json")
     parser.add_argument("--output_dir", type=str, required=True, help="Directory for logs & checkpoints")
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch_size", type=int, default=64)
@@ -88,6 +99,9 @@ def main() -> None:
     parser.add_argument("--stride", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default=None, help="cuda or cpu (auto‑detect if omitted)")
+    parser.add_argument("--weight_decay", type=float, default=1e-3, help="AdamW weight decay")
+    parser.add_argument("--label_smoothing", type=float, default=0.05, help="CrossEntropy label smoothing")
+    parser.add_argument("--grad_clip", type=float, default=1.0, help="Gradient clipping max norm")
     args = parser.parse_args()
 
     set_seed(args.seed)
@@ -96,15 +110,23 @@ def main() -> None:
 
     device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
 
-    # Datasets & loaders
-    train_dataset = SequenceDataset(args.train_npz, window_len=args.window_len, stride=args.stride)
-    val_dataset = SequenceDataset(args.val_npz, window_len=args.window_len, stride=args.stride)
+    # Datasets & loaders (supports single NPZ or manifest JSON for MultiChunkDataset)
+    train_chunks = _load_chunk_paths(args.train_npz)
+    val_chunks = _load_chunk_paths(args.val_npz)
+    if len(train_chunks) == 1:
+        train_dataset = SequenceDataset(train_chunks[0], window_len=args.window_len, stride=args.stride)
+    else:
+        train_dataset = MultiChunkDataset(train_chunks, window_len=args.window_len, stride=args.stride)
+    if len(val_chunks) == 1:
+        val_dataset = SequenceDataset(val_chunks[0], window_len=args.window_len, stride=args.stride)
+    else:
+        val_dataset = MultiChunkDataset(val_chunks, window_len=args.window_len, stride=args.stride)
     train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=0)
     val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
 
     model = SequenceOutcomeModel().to(device)
-    criterion = nn.CrossEntropyLoss()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
     best_val_loss = float('inf')
     no_improve_epochs = 0
@@ -125,6 +147,8 @@ def main() -> None:
             epoch_loss_sum += loss.item() * batch_sz
             epoch_samples += batch_sz
             loss.backward()
+            if args.grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             optimizer.step()
         epoch_train_loss = epoch_loss_sum / epoch_samples if epoch_samples > 0 else float('nan')
         # Validation
@@ -159,6 +183,9 @@ def main() -> None:
         "epochs": args.epochs,
         "batch_size": args.batch_size,
         "lr": args.lr,
+        "weight_decay": args.weight_decay,
+        "label_smoothing": args.label_smoothing,
+        "grad_clip": args.grad_clip,
         "window_len": args.window_len,
         "stride": args.stride,
         "seed": args.seed,
