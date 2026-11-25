@@ -13,10 +13,12 @@ Processes raw PGN games into machine-learning ready datasets with:
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 from io import StringIO
 from pathlib import Path
 import sys
+import warnings
 
 # Ensure repository root is on sys.path for direct CLI execution
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -25,7 +27,9 @@ if str(REPO_ROOT) not in sys.path:
 
 from typing import Any, Dict, List, Optional, Set, Tuple
 import chess.pgn
+import os
 import numpy as np
+import chess
 import pandas as pd
 
 from src.data.board_encoder import board_to_tensor, encode_move
@@ -131,12 +135,17 @@ def process_pgn(
             except Exception:
                 rejection_counts["corrupted_syntax"] += 1
                 total_games_read += 1
+                if total_games_read % 50000 == 0:
+                    print(f"Processed {total_games_read} games so far…")
                 continue
 
             if game is None:
                 break
 
             total_games_read += 1
+            if total_games_read % 50000 == 0:
+                print(f"Processed {total_games_read} games so far…")
+
             headers = game.headers
             result = headers.get("Result", "*").strip()
 
@@ -248,7 +257,6 @@ def process_pgn(
                     "black_elo": black_elo,
                     "outcome": outcome_label,
                     "fen": fen_before,
-                    "board_tensor": board_to_tensor(board),
                 })
 
             board.push(move)
@@ -290,31 +298,112 @@ def save_dataset_split(
 
     created_files: Dict[str, Path] = {}
 
-    # 1. Save positions to NPZ
+    # 1. Save positions to NPZ using a memmap to avoid loading the full tensor array into RAM
     pos_path = out_dir / f"{split_name}_positions.npz"
     if positions:
-        tensors = np.stack([p["board_tensor"] for p in positions], axis=0).astype(np.uint8)
-        outcomes = np.array([p["outcome"] for p in positions], dtype=np.int8)
-        turns = np.array([p["turn"] for p in positions], dtype=np.int8)
-        white_elos = np.array([p["white_elo"] for p in positions], dtype=np.int16)
-        black_elos = np.array([p["black_elo"] for p in positions], dtype=np.int16)
-        plies = np.array([p["ply"] for p in positions], dtype=np.int16)
-        game_ids = np.array([p["game_id"] for p in positions], dtype=object)
-        fens = np.array([p["fen"] for p in positions], dtype=object)
+        N = len(positions)
+        # Allocate a temporary memmap file for the large tensor array.
+        # We keep an explicit reference to the underlying mmap object so we can
+        # close the OS-level file handle on Windows before attempting os.remove().
+        tensors_memmap_path = pos_path.with_suffix('.tensors.memmap')
+        memmap_created = False
+        tensors_mem = None
+        _raw_mmap = None
+        orig_exc: Optional[BaseException] = None
+        cleanup_errors: List[Exception] = []
 
-        np.savez_compressed(
-            pos_path,
-            tensors=tensors,
-            outcomes=outcomes,
-            turns=turns,
-            white_elos=white_elos,
-            black_elos=black_elos,
-            plies=plies,
-            game_ids=game_ids,
-            fens=fens,
-        )
+        try:
+            tensors_mem = np.memmap(
+                filename=str(tensors_memmap_path),
+                dtype=np.uint8,
+                mode='w+',
+                shape=(N, 8, 8, 18),
+            )
+            memmap_created = True
+            _raw_mmap = getattr(tensors_mem, "_mmap", None)
+
+            # Allocate small arrays in memory (these are tiny compared to the tensor data)
+            outcomes = np.empty(N, dtype=np.int8)
+            turns = np.empty(N, dtype=np.int8)
+            white_elos = np.empty(N, dtype=np.int16)
+            black_elos = np.empty(N, dtype=np.int16)
+            plies = np.empty(N, dtype=np.int16)
+            game_ids = []
+            fens = []
+
+            for i, p in enumerate(positions):
+                # Generate the board tensor from the stored FEN using the canonical encoder.
+                # Position records do not carry a precomputed tensor; we decode on the fly
+                # so that serialization never depends on a 'board_tensor' key.
+                board = chess.Board(p["fen"])
+                tensors_mem[i] = board_to_tensor(board)
+                outcomes[i] = p["outcome"]
+                turns[i] = p["turn"]
+                white_elos[i] = p["white_elo"]
+                black_elos[i] = p["black_elo"]
+                plies[i] = p["ply"]
+                game_ids.append(p["game_id"])
+                fens.append(p["fen"])
+            # Ensure data is flushed to disk before compression
+            tensors_mem.flush()
+            # Convert lists to numpy arrays for storage
+            game_ids_arr = np.array(game_ids, dtype=str)
+            fens_arr = np.array(fens, dtype=str)
+            # Write compressed NPZ directly from the memmap (no extra copy of the large tensor array)
+            np.savez_compressed(
+                pos_path,
+                tensors=tensors_mem,
+                outcomes=outcomes,
+                turns=turns,
+                white_elos=white_elos,
+                black_elos=black_elos,
+                plies=plies,
+                game_ids=game_ids_arr,
+                fens=fens_arr,
+            )
+        except BaseException as e:
+            orig_exc = e
+            raise
+        finally:
+            if memmap_created:
+                # 1. Explicitly close the OS-level file handle
+                if _raw_mmap is not None:
+                    try:
+                        _raw_mmap.close()
+                    except Exception as close_err:
+                        cleanup_errors.append(close_err)
+
+                # 2. Delete memmap reference and run gc to release buffers
+                del tensors_mem
+                _raw_mmap = None
+                gc.collect()
+
+                # 3. Remove the temporary memmap file
+                try:
+                    if tensors_memmap_path.exists():
+                        os.remove(tensors_memmap_path)
+                except FileNotFoundError:
+                    pass
+                except Exception as rm_err:
+                    cleanup_errors.append(rm_err)
+
+                # 4. Report cleanup failures without hiding original processing exception
+                if cleanup_errors:
+                    err_msg = (
+                        f"Cleanup failed for temporary memmap {tensors_memmap_path}: "
+                        f"{'; '.join(str(e) for e in cleanup_errors)}"
+                    )
+                    warnings.warn(err_msg, RuntimeWarning)
+                    print(f"Warning: {err_msg}", file=sys.stderr)
+                    if orig_exc is not None:
+                        if hasattr(orig_exc, "add_note"):
+                            orig_exc.add_note(err_msg)
+                    else:
+                        if len(cleanup_errors) == 1:
+                            raise cleanup_errors[0]
+                        raise RuntimeError(err_msg)
     else:
-        # Create empty placeholder array structures if split has 0 examples
+        # Empty split – create placeholder arrays
         np.savez_compressed(
             pos_path,
             tensors=np.zeros((0, 8, 8, 18), dtype=np.uint8),
@@ -323,12 +412,12 @@ def save_dataset_split(
             white_elos=np.zeros((0,), dtype=np.int16),
             black_elos=np.zeros((0,), dtype=np.int16),
             plies=np.zeros((0,), dtype=np.int16),
-            game_ids=np.zeros((0,), dtype=object),
-            fens=np.zeros((0,), dtype=object),
+            game_ids=np.zeros((0,), dtype=str),
+            fens=np.zeros((0,), dtype=str),
         )
     created_files["positions"] = pos_path
 
-    # 2. Save moves to CSV
+    # 2. Save moves to CSV (unchanged)
     moves_path = out_dir / f"{split_name}_moves.csv"
     if moves:
         df_moves = pd.DataFrame(moves)
@@ -340,7 +429,6 @@ def save_dataset_split(
     created_files["moves"] = moves_path
 
     return created_files
-
 
 def save_processed_dataset(
     summary: Dict[str, Any],
