@@ -126,33 +126,27 @@ class MultiChunkDataset(Dataset):
             if missing:
                 raise KeyError(f"Missing fields in {path}: {missing}")
 
-            # Store references (mmap arrays, not copies)
+            # Store mmap references (no array copies) – tensors stay on disk via mmap
             self._chunk_data.append({
                 "tensors": data["tensors"],
                 "outcomes": data["outcomes"],
-                "game_ids": data["game_ids"],
-                "plies": data["plies"],
                 "white_elos": data["white_elos"],
                 "black_elos": data["black_elos"],
             })
 
-            # Build windows for this chunk (same logic as SequenceDataset)
-            game_ids = data["game_ids"]
-            plies = data["plies"]
-            order = np.lexsort((plies, game_ids))
-            tensors = data["tensors"][order]
-            outcomes = data["outcomes"][order]
-            game_ids = game_ids[order]
-            plies = plies[order]
-            white_elos = data["white_elos"][order]
-            black_elos = data["black_elos"][order]
+            # Build windows per game in the unsorted array (correct grouping)
+            game_groups = {}
+            for i, gid in enumerate(data["game_ids"]):
+                if gid not in game_groups:
+                    game_groups[gid] = []
+                game_groups[gid].append(i)
 
-            unique_ids, start_idxs, counts = np.unique(game_ids, return_index=True, return_counts=True)
-            for gid, start, cnt in zip(unique_ids, start_idxs, counts):
-                if cnt < self.window_len:
-                    continue
-                for w_start in range(0, cnt - self.window_len + 1, self.stride):
-                    self._windows.append((ci, start + w_start, gid, start))
+            for gid, indices in game_groups.items():
+                # Sort indices for this game (they are already in order of appearance)
+                indices = sorted(indices)
+                for i in range(len(indices) - self.window_len + 1):
+                    start_idx = indices[i]
+                    self._windows.append((ci, start_idx, gid, start_idx))
 
     def __len__(self) -> int:
         return len(self._windows)
