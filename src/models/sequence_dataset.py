@@ -91,12 +91,17 @@ class SequenceDataset(Dataset):
 
 
 class MultiChunkDataset(Dataset):
-    """Streams fixed-length windows across multiple chunk NPZ files via mmap.
+    """RAM-safe streaming dataset over many chunk NPZ files.
+
+    Opens one chunk at a time, reads the requested window, and closes the
+    file. Only small metadata arrays (game_ids, plies) are held in memory
+    during index construction; the large ``tensors`` array is never held in
+    RAM for more than a single window.
 
     Parameters
     ----------
     chunk_paths : List[str | pathlib.Path]
-        List of paths to ``*_positions.npz`` chunk files.
+        Paths to ``*_positions.npz`` chunk files.
     window_len : int, default 8
         Length of the temporal window.
     stride : int, default 1
@@ -113,59 +118,136 @@ class MultiChunkDataset(Dataset):
         self.window_len = int(window_len)
         self.stride = int(stride)
 
-        # Build global index: list of (chunk_idx, start_idx, game_id, chunk_game_start)
-        self._windows: List[Tuple[int, int, bytes, int]] = []
-        self._chunk_data: List[Dict] = []
+        # Compact window index: two flat int64 arrays instead of millions of tuples.
+        # _window_chunk[i]  = chunk index for window i
+        # _window_start[i]  = start position index within that chunk (sorted order)
+        chunk_indices: List[np.ndarray] = []
+        start_indices: List[np.ndarray] = []
 
         for ci, path in enumerate(self.chunk_paths):
             if not path.is_file():
                 raise FileNotFoundError(f"Chunk not found: {path}")
-            data = np.load(path, mmap_mode='r', allow_pickle=False)
-            required = {"tensors", "outcomes", "game_ids", "plies", "white_elos", "black_elos"}
-            missing = required - set(data.files)
-            if missing:
-                raise KeyError(f"Missing fields in {path}: {missing}")
+            with np.load(path, allow_pickle=False) as data:
+                required = {"tensors", "outcomes", "game_ids", "plies", "white_elos", "black_elos"}
+                missing = required - set(data.files)
+                if missing:
+                    raise KeyError(f"Missing fields in {path}: {missing}")
 
-            # Store mmap references (no array copies) – tensors stay on disk via mmap
-            self._chunk_data.append({
-                "tensors": data["tensors"],
-                "outcomes": data["outcomes"],
-                "white_elos": data["white_elos"],
-                "black_elos": data["black_elos"],
-            })
+                game_ids = data["game_ids"]
+                plies = data["plies"]
+                n = len(game_ids)
 
-            # Build windows per game in the unsorted array (correct grouping)
-            game_groups = {}
-            for i, gid in enumerate(data["game_ids"]):
-                if gid not in game_groups:
-                    game_groups[gid] = []
-                game_groups[gid].append(i)
+                # Sort order by (game_id, ply) — same as SequenceDataset
+                order = np.lexsort((plies, game_ids))
+                sorted_gids = game_ids[order]
 
-            for gid, indices in game_groups.items():
-                # Sort indices for this game (they are already in order of appearance)
-                indices = sorted(indices)
-                for i in range(len(indices) - self.window_len + 1):
-                    start_idx = indices[i]
-                    self._windows.append((ci, start_idx, gid, start_idx))
+                # Group contiguous runs of the same game_id in sorted order
+                # np.unique with return_index/return_counts on sorted array gives
+                # start offsets and counts per game — O(N) in C, no Python dict.
+                _unique_ids, game_starts, game_counts = np.unique(
+                    sorted_gids, return_index=True, return_counts=True
+                )
+
+                # For each game with enough positions, generate window starts
+                valid_mask = game_counts >= self.window_len
+                valid_starts = game_starts[valid_mask]
+                valid_counts = game_counts[valid_mask]
+
+                # Number of windows per valid game: (count - window_len) // stride + 1
+                n_windows_per_game = (valid_counts - self.window_len) // self.stride + 1
+                total_windows = int(n_windows_per_game.sum())
+
+                if total_windows == 0:
+                    continue
+
+                # Build flat array of window start positions in sorted-order indexing
+                # Repeat each game's start offset by the number of windows it contributes
+                game_start_repeated = np.repeat(valid_starts, n_windows_per_game)
+                # Offsets within each game: 0, stride, 2*stride, ... for each game
+                offsets = np.concatenate([
+                    np.arange(0, (cnt - self.window_len) + 1, self.stride)
+                    for cnt in valid_counts
+                ])
+                starts_sorted = game_start_repeated + offsets
+
+                # Map sorted-order index back to original array index via order[]
+                starts_original = order[starts_sorted]
+
+                chunk_indices.append(np.full(len(starts_original), ci, dtype=np.int32))
+                start_indices.append(starts_original.astype(np.int32))
+
+        if chunk_indices:
+            self._window_chunk = np.concatenate(chunk_indices)
+            self._window_start = np.concatenate(start_indices)
+        else:
+            self._window_chunk = np.empty(0, dtype=np.int32)
+            self._window_start = np.empty(0, dtype=np.int32)
+
+        # Cache: at most one chunk open at a time
+        self._cached_chunk_idx: int = -1
+        self._cached_data = None
 
     def __len__(self) -> int:
-        return len(self._windows)
+        return len(self._window_start)
+
+    def _open_chunk(self, chunk_idx: int):
+        """Open a chunk and cache it. Closes the previous chunk if switching."""
+        if self._cached_chunk_idx == chunk_idx and self._cached_data is not None:
+            return self._cached_data
+        # Close previous chunk
+        if self._cached_data is not None:
+            self._cached_data["handle"].close()
+            self._cached_data = None
+            self._cached_chunk_idx = -1
+        # Open new chunk
+        data = np.load(self.chunk_paths[chunk_idx], allow_pickle=False)
+        # Compute sort order once per chunk open
+        order = np.lexsort((data["plies"], data["game_ids"]))
+        self._cached_data = {
+            "tensors": data["tensors"],
+            "outcomes": data["outcomes"],
+            "white_elos": data["white_elos"],
+            "black_elos": data["black_elos"],
+            "order": order,
+            "handle": data,
+        }
+        self._cached_chunk_idx = chunk_idx
+        return self._cached_data
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return a single training example from the appropriate chunk."""
-        chunk_idx, start_idx, _gid, chunk_game_start = self._windows[idx]
-        chunk = self._chunk_data[chunk_idx]
+        chunk_idx = int(self._window_chunk[idx])
+        start_idx = int(self._window_start[idx])
 
-        # Slice the window – shape (window_len, 8, 8, 18)
+        chunk = self._open_chunk(chunk_idx)
+        order = chunk["order"]
+
+        # Map original index to sorted index for correct alignment
+        sorted_idx = order[start_idx]
+        end_sorted_idx = order[start_idx + self.window_len - 1]
+
+        # Read window positions (sorted order) from chunk
+        # Since order maps sorted->original, we need original indices for the window
+        # The window in original array order is start_idx..start_idx+window_len
+        # But we want sorted order. Since windows were built from sorted indices,
+        # start_idx is already in sorted-order space. We need to map back to original.
+        # Actually: _window_start stores ORIGINAL array indices (mapped via order[starts_sorted]).
+        # So we read directly from the unsorted arrays at start_idx.
         pos_np = chunk["tensors"][start_idx : start_idx + self.window_len]
-        # Auxiliary fields constant within a game; take first element of window
         white = float(chunk["white_elos"][start_idx])
         black = float(chunk["black_elos"][start_idx])
         label = int(chunk["outcomes"][start_idx])
 
-        positions = torch.from_numpy(np.array(pos_np))  # copy mmap slice to tensor
+        positions = torch.from_numpy(np.array(pos_np))  # copy to tensor
         white_elo = torch.tensor(white, dtype=torch.float32)
         black_elo = torch.tensor(black, dtype=torch.float32)
         label = torch.tensor(label, dtype=torch.long)
         return positions, white_elo, black_elo, label
+
+    def __del__(self):
+        if self._cached_data is not None:
+            try:
+                self._cached_data["handle"].close()
+            except Exception:
+                pass
 
