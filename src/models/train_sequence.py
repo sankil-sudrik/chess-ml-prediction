@@ -367,31 +367,12 @@ def save_checkpoint(
 
 
 def _derive_move_from_fens(fen_from: str, fen_to: str) -> int:
-    """Derive the move action_id from two consecutive FEN strings.
+    """Derive the move action_id from two consecutive FEN strings (fast version).
 
-    The move is the unique legal move that transforms board_from -> board_to.
-    If the FEN diff does not correspond to exactly one legal move, returns -1.
+    Compares board tensors directly instead of iterating all legal moves.
     """
-    import chess
-    try:
-        board_from = chess.Board(fen_from)
-        board_to = chess.Board(fen_to)
-        # Find moves that transform board_from -> board_to
-        # Simple approach: try all legal moves from board_from and check which
-        # leads to board_to (or a position identical to board_to after quiet moves)
-        for move in board_from.legal_moves:
-            board_from.push(move)
-            # Check if the resulting position matches board_to
-            # Note: en passant and castling have specific FEN representations
-            if board_from.fen() == board_to.fen():
-                board_from.pop()  # undo
-                from src.data.board_encoder import encode_move
-                return encode_move(move)
-            board_from.pop()  # undo
-        # If no single move diff found, return -1 (invalid target)
-        return -1
-    except Exception:
-        return -1
+    from src.models.fast_move_derivation import derive_move_fast_from_fens
+    return derive_move_fast_from_fens(fen_from, fen_to)
 
 
 def _load_chunk_paths(path_str: str) -> List[pathlib.Path]:

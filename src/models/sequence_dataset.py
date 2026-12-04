@@ -246,7 +246,7 @@ class _ChunkCache:
 
 
 def _derive_move_label_from_chunk(chunk_data: Dict, window_start_idx: int, window_len: int = 1) -> int:
-    """Derive the move action_id from the position after a window.
+    """Derive the move action_id from the position after a window (fast version).
 
     The move is derived from the last position in the window (window_start_idx + window_len - 1)
     to the next position after the window (window_start_idx + window_len).
@@ -254,37 +254,8 @@ def _derive_move_label_from_chunk(chunk_data: Dict, window_start_idx: int, windo
     This gives the move that follows the input sequence, which is what the model should predict.
     Returns action_id (0..4191) or -1 if the diff is not exactly one legal move or FENs unavailable.
     """
-    import chess
-    try:
-        if "fens" not in chunk_data:
-            return -1
-        fens = chunk_data["fens"]
-        last_idx = window_start_idx + window_len - 1
-        next_idx = window_start_idx + window_len
-
-        # Need both FENs - cannot derive move at chunk boundaries
-        if next_idx >= len(fens) or last_idx >= len(fens):
-            return -1
-
-        fen_from = str(fens[last_idx])
-        fen_to = str(fens[next_idx])
-
-        board_from = chess.Board(fen_from)
-        board_to = chess.Board(fen_to)
-
-        # Try all legal moves from board_from that result in board_to
-        for move in board_from.legal_moves:
-            board_from.push(move)
-            if board_from.fen() == board_to.fen():
-                board_from.pop()  # undo
-                from src.data.board_encoder import encode_move
-                return encode_move(move)
-            board_from.pop()  # undo
-
-        # If no single move diff found, return -1 (invalid target)
-        return -1
-    except Exception:
-        return -1
+    from src.models.fast_move_derivation import derive_move_from_chunk_fast
+    return derive_move_from_chunk_fast(chunk_data, window_start_idx, window_len)
 
 
 class StreamingMultiChunkDataset(Dataset):
