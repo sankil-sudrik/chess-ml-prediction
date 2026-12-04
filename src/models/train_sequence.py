@@ -34,6 +34,7 @@ from torch.cuda.amp import GradScaler, autocast
 
 from src.models.sequence_outcome import SequenceOutcomeModel
 from src.models.sequence_dataset import (
+    FixedSubsetSampler,
     SequenceDataset,
     StreamingMultiChunkDataset,
     StreamingMultiChunkDatasetVal,
@@ -422,16 +423,23 @@ def create_dataloaders(
     num_workers: int,
     epoch: int = 0,
     seed: int = 42,
+    train_sample_frac: float = 1.0,
+    val_max_windows: Optional[int] = 200000,
 ) -> tuple[DataLoader, DataLoader]:
     """Create train and validation dataloaders with streaming datasets."""
-    # Training dataset with interleaved sampling
+    # Train pipeline holds only one training chunk in memory at a time
     train_dataset = StreamingMultiChunkDataset(
         train_chunks,
         window_len=window_len,
         stride=stride,
-        cache_size=cache_size,
+        cache_size=1,
     )
-    train_sampler = StreamingSampler(train_dataset, epoch=epoch, seed=seed)
+    train_sampler = StreamingSampler(
+        train_dataset,
+        epoch=epoch,
+        seed=seed,
+        sample_frac=train_sample_frac,
+    )
     train_loader = DataLoader(
         train_dataset,
         batch_size=batch_size,
@@ -441,17 +449,22 @@ def create_dataloaders(
         drop_last=False,
     )
 
-    # Validation dataset (sequential, no interleaving)
+    # Validation dataset (sequential, fixed subset up to val_max_windows)
     val_dataset = StreamingMultiChunkDatasetVal(
         val_chunks,
         window_len=window_len,
         stride=stride,
         cache_size=cache_size,
     )
+    val_sampler = FixedSubsetSampler(
+        len(val_dataset),
+        max_windows=val_max_windows,
+        seed=seed,
+    )
     val_loader = DataLoader(
         val_dataset,
         batch_size=batch_size,
-        shuffle=False,
+        sampler=val_sampler,
         num_workers=num_workers,
         pin_memory=torch.cuda.is_available(),
         drop_last=False,
@@ -482,7 +495,12 @@ def main() -> None:
     parser.add_argument("--multi_task_lambda", type=float, default=0.5, help="Weight for move loss in combined loss (0 = outcome only)")
     parser.add_argument("--force_gpu", action="store_true", help="Fail if GPU not available instead of falling back to CPU")
     parser.add_argument("--precision", type=str, default="auto", choices=["auto", "fp32", "fp16", "bf16"], help="Mixed precision mode")
+    parser.add_argument("--train_sample_frac", type=float, default=0.10, help="Fraction of train windows to sample each epoch (0.0, 1.0]")
+    parser.add_argument("--val_max_windows", type=int, default=200000, help="Maximum number of validation windows to evaluate per epoch")
     args = parser.parse_args()
+
+    if not (0.0 < args.train_sample_frac <= 1.0):
+        parser.error(f"--train_sample_frac must be in (0.0, 1.0], got {args.train_sample_frac}")
 
     set_seed(args.seed)
     out_dir = pathlib.Path(args.output_dir)
@@ -539,6 +557,8 @@ def main() -> None:
         args.num_workers,
         epoch=0,
         seed=args.seed,
+        train_sample_frac=args.train_sample_frac,
+        val_max_windows=args.val_max_windows,
     )
 
     model = SequenceOutcomeModel().to(device)
@@ -613,6 +633,8 @@ def main() -> None:
                     args.num_workers,
                     epoch=epoch - 1,  # epoch is 1-indexed for sampler
                     seed=args.seed,
+                    train_sample_frac=args.train_sample_frac,
+                    val_max_windows=args.val_max_windows,
                 )
             else:
                 # For first epoch, only create val_loader (train_loader already exists)
@@ -626,6 +648,8 @@ def main() -> None:
                     args.num_workers,
                     epoch=epoch - 1,
                     seed=args.seed,
+                    train_sample_frac=args.train_sample_frac,
+                    val_max_windows=args.val_max_windows,
                 )[1]
 
             # Initialize GradScaler for mixed precision
