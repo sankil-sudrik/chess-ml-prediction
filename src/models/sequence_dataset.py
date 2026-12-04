@@ -1,3 +1,4 @@
+import math
 import numpy as np
 import pathlib
 from typing import List, Tuple, Dict, Union, Optional, Iterator
@@ -487,8 +488,37 @@ class StreamingSampler(Sampler[int]):
             return iter([])
 
         if self.sample_frac < 1.0:
-            selected = rng.choice(total, size=self.num_samples, replace=False)
-            return iter(selected.tolist())
+            # Allocate self.num_samples proportionally across chunks (largest-remainder method)
+            exact_counts = [c * self.num_samples / total for c in chunk_counts]
+            per_chunk_k = [int(math.floor(x)) for x in exact_counts]
+            remainder = self.num_samples - sum(per_chunk_k)
+            if remainder > 0:
+                remainders = sorted(
+                    range(len(chunk_counts)),
+                    key=lambda ci: (exact_counts[ci] - per_chunk_k[ci], -ci),
+                    reverse=True,
+                )
+                for ci in remainders[:remainder]:
+                    if per_chunk_k[ci] < chunk_counts[ci]:
+                        per_chunk_k[ci] += 1
+
+            offsets = []
+            running = 0
+            for c in chunk_counts:
+                offsets.append(running)
+                running += c
+
+            # Shuffle chunk order each epoch, then emit shuffled windows per chunk contiguously
+            chunk_order = rng.permutation(len(chunk_counts))
+            indices: List[int] = []
+            for ci in chunk_order:
+                k = per_chunk_k[ci]
+                if k <= 0:
+                    continue
+                local_selected = rng.choice(chunk_counts[ci], size=k, replace=False)
+                offset = offsets[ci]
+                indices.extend((offset + local_selected).tolist())
+            return iter(indices)
 
         # Generate indices for ALL windows (full coverage per epoch)
         indices = []
