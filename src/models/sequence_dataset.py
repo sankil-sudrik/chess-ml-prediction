@@ -364,7 +364,7 @@ class StreamingMultiChunkDataset(Dataset):
 
     def _sample_chunk(self, rng: np.random.Generator) -> int:
         """Sample a chunk index weighted by window count."""
-        return int(rng.choice(len(self._chunk_paths), p=self._chunk_weights))
+        return int(rng.choice(len(self.chunk_paths), p=self._chunk_weights))
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
         """
@@ -433,7 +433,7 @@ class StreamingMultiChunkDataset(Dataset):
                 "num_windows": self._chunk_window_counts[i],
                 "weight": float(self._chunk_weights[i]),
             }
-            for i in range(len(self._chunk_paths))
+            for i in range(len(self.chunk_paths))
         ]
 
     def close(self):

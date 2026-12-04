@@ -12,7 +12,7 @@ from unittest import mock
 
 import numpy as np
 
-from src.models.sequence_dataset import discover_chunks
+from src.models.sequence_dataset import StreamingMultiChunkDataset, discover_chunks
 from src.models.train_sequence import create_dataloaders
 
 
@@ -292,6 +292,32 @@ class TestSamplingAndCache(unittest.TestCase):
         finally:
             train_loader.dataset.close()
             val_loader.dataset.close()
+
+    def test_get_chunk_info_and_sample_chunk_helper(self):
+        """get_chunk_info() and _sample_chunk() use self.chunk_paths without AttributeError."""
+        ds = StreamingMultiChunkDataset(
+            self.train_chunks,
+            window_len=4,
+            stride=1,
+            cache_size=1,
+        )
+        try:
+            info = ds.get_chunk_info()
+            self.assertEqual(len(info), len(self.train_chunks))
+            for idx, entry in enumerate(info):
+                self.assertEqual(set(entry.keys()), {"path", "num_windows", "weight"})
+                self.assertEqual(entry["path"], str(self.train_chunks[idx]))
+                self.assertGreater(entry["num_windows"], 0)
+                self.assertGreater(entry["weight"], 0.0)
+            self.assertAlmostEqual(sum(e["weight"] for e in info), 1.0, places=6)
+
+            rng = np.random.default_rng(42)
+            sampled = ds._sample_chunk(rng)
+            self.assertIsInstance(sampled, int)
+            self.assertGreaterEqual(sampled, 0)
+            self.assertLess(sampled, len(self.train_chunks))
+        finally:
+            ds.close()
 
 
 if __name__ == "__main__":
