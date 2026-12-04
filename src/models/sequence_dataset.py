@@ -448,9 +448,10 @@ class StreamingSampler(Sampler[int]):
     before moving to the next.
 
     Guarantees:
-    - Every training window is visited exactly once per epoch (full coverage)
+    - When sample_frac == 1.0, every training window is visited exactly once per epoch
+    - When sample_frac < 1.0, a reproducible random fraction of windows is sampled per epoch
     - Chunks are interleaved at the index level (not just batch level)
-    - Deterministic per epoch via seeding
+    - Deterministic per epoch via seeding (base_seed + epoch * 10000)
     """
 
     def __init__(
@@ -458,11 +459,21 @@ class StreamingSampler(Sampler[int]):
         dataset: StreamingMultiChunkDataset,
         epoch: int = 0,
         seed: int = 42,
+        sample_frac: float = 1.0,
     ):
+        if not (0.0 < sample_frac <= 1.0):
+            raise ValueError(f"sample_frac must be in (0.0, 1.0], got {sample_frac}")
         self.dataset = dataset
         self.epoch = epoch
         self.base_seed = seed
-        self.num_samples = len(dataset)
+        self.sample_frac = float(sample_frac)
+        self._total_windows = len(dataset)
+        if self._total_windows == 0:
+            self.num_samples = 0
+        elif self.sample_frac >= 1.0:
+            self.num_samples = self._total_windows
+        else:
+            self.num_samples = max(1, int(round(self._total_windows * self.sample_frac)))
 
     def __iter__(self) -> Iterator[int]:
         # Create deterministic RNG for this epoch
@@ -474,6 +485,10 @@ class StreamingSampler(Sampler[int]):
 
         if total == 0:
             return iter([])
+
+        if self.sample_frac < 1.0:
+            selected = rng.choice(total, size=self.num_samples, replace=False)
+            return iter(selected.tolist())
 
         # Generate indices for ALL windows (full coverage per epoch)
         indices = []
@@ -498,6 +513,40 @@ class StreamingSampler(Sampler[int]):
 
     def set_epoch(self, epoch: int):
         self.epoch = epoch
+
+
+class FixedSubsetSampler(Sampler[int]):
+    """Deterministic fixed subset sampler seeded only by `seed` (independent of epoch).
+
+    Used for validation so that the exact same subset of up to `max_windows`
+    windows is evaluated every epoch.
+    """
+
+    def __init__(
+        self,
+        num_total: int,
+        max_windows: Optional[int] = None,
+        seed: int = 42,
+    ):
+        self.num_total = int(num_total)
+        self.max_windows = max_windows
+        self.seed = int(seed)
+
+        if self.num_total <= 0:
+            self._indices: List[int] = []
+        elif self.max_windows is None or self.max_windows <= 0 or self.num_total <= self.max_windows:
+            self._indices = list(range(self.num_total))
+        else:
+            rng = np.random.default_rng(seed=self.seed)
+            chosen = rng.choice(self.num_total, size=self.max_windows, replace=False)
+            chosen.sort()
+            self._indices = chosen.tolist()
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self._indices)
+
+    def __len__(self) -> int:
+        return len(self._indices)
 
 
 class StreamingMultiChunkDatasetVal(Dataset):
