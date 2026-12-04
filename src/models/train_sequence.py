@@ -568,7 +568,7 @@ def main() -> None:
 
     # Learning rate scheduler
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode='min', factor=0.5, patience=2, verbose=True, min_lr=1e-6
+        optimizer, mode='min', factor=0.5, patience=2, min_lr=1e-6
     )
 
     # Resume from checkpoint if provided
