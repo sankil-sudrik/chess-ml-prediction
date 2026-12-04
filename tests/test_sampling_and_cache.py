@@ -220,6 +220,79 @@ class TestSamplingAndCache(unittest.TestCase):
         self.assertIn("--val_max_windows", res.stdout)
         self.assertIn("--cache_size", res.stdout)
 
+    def test_sample_frac_010_emits_exact_num_samples_and_unique_indices(self):
+        """With sample_frac=0.10, emitted indices count equals num_samples and all indices are unique."""
+        train_loader, val_loader = create_dataloaders(
+            self.train_chunks, self.val_chunks,
+            batch_size=4, window_len=4, stride=1,
+            cache_size=2, num_workers=0, epoch=0, seed=42,
+            train_sample_frac=0.10, val_max_windows=200000,
+        )
+        try:
+            indices = list(train_loader.sampler)
+            self.assertEqual(len(indices), train_loader.sampler.num_samples)
+            self.assertEqual(len(indices), len(train_loader.sampler))
+            self.assertEqual(len(set(indices)), len(indices))
+        finally:
+            train_loader.dataset.close()
+            val_loader.dataset.close()
+
+    def test_contiguous_chunks_minimize_chunk_changes(self):
+        """With cache_size=1 and sample_frac=0.10, chunk changes <= number of chunks in epoch."""
+        # Build 5 larger chunks so num_samples (~50) >> num_chunks (5)
+        many_train_chunks = []
+        for i in range(5):
+            tp = self.temp_dir / f"big_chunk_{i}" / "train_positions.npz"
+            tp.parent.mkdir(parents=True, exist_ok=True)
+            _make_synthetic_npz(tp, num_games=10, plies_per_game=14)
+            many_train_chunks.append(tp)
+
+        load_calls = []
+        orig_np_load = np.load
+
+        def counting_load(file, *args, **kwargs):
+            load_calls.append(str(file))
+            return orig_np_load(file, *args, **kwargs)
+
+        train_loader, val_loader = create_dataloaders(
+            many_train_chunks, self.val_chunks,
+            batch_size=4, window_len=4, stride=1,
+            cache_size=2, num_workers=0, epoch=0, seed=42,
+            train_sample_frac=0.10, val_max_windows=200000,
+        )
+        try:
+            self.assertEqual(train_loader.dataset.cache_size, 1)
+            indices = list(train_loader.sampler)
+            chunk_counts = train_loader.dataset._chunk_window_counts
+
+            # Map each emitted global index to its chunk index
+            chunk_seq = []
+            for idx in indices:
+                rem = idx
+                for ci, count in enumerate(chunk_counts):
+                    if rem < count:
+                        chunk_seq.append(ci)
+                        break
+                    rem -= count
+
+            chunk_changes = sum(
+                1 for a, b in zip(chunk_seq, chunk_seq[1:]) if a != b
+            )
+            chunks_in_epoch = len(set(chunk_seq))
+            print(f"chunk_changes={chunk_changes}, chunks_in_epoch={chunks_in_epoch}, num_samples={len(indices)}")
+
+            self.assertGreater(len(indices), chunks_in_epoch * 5)
+            self.assertLessEqual(chunk_changes, chunks_in_epoch)
+
+            # Also verify actual np.load calls during full DataLoader iteration with cache_size=1
+            with mock.patch("src.models.sequence_dataset.np.load", side_effect=counting_load):
+                for _ in train_loader:
+                    pass
+            self.assertLessEqual(len(load_calls), chunks_in_epoch)
+        finally:
+            train_loader.dataset.close()
+            val_loader.dataset.close()
+
 
 if __name__ == "__main__":
     unittest.main()
