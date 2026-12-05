@@ -250,10 +250,10 @@ def evaluate(
                     move_correct_top1.append(int((top1_pred[valid_mask] == move_label[valid_mask]).sum().item()))
                     # Top-3 accuracy
                     top3_pred = torch.topk(logits_move, 3, dim=1).indices
-                    move_correct_top3.append(int((top3_pred == move_label[valid_mask].unsqueeze(1)).any(dim=1).sum().item()))
+                    move_correct_top3.append(int((top3_pred[valid_mask] == move_label[valid_mask].unsqueeze(1)).any(dim=1).sum().item()))
                     # Top-5 accuracy
                     top5_pred = torch.topk(logits_move, 5, dim=1).indices
-                    move_correct_top5.append(int((top5_pred == move_label[valid_mask].unsqueeze(1)).any(dim=1).sum().item()))
+                    move_correct_top5.append(int((top5_pred[valid_mask] == move_label[valid_mask].unsqueeze(1)).any(dim=1).sum().item()))
 
     gpu_mem_after = get_gpu_memory_info()
     acc = accuracy_score(all_labels, all_preds)
