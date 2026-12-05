@@ -205,6 +205,8 @@ def evaluate(
     move_total_valid: int = 0
     loss_sum = 0.0  # outcome loss only
     combined_loss_sum = 0.0  # combined loss (outcome + lambda * move)
+    combined_samples = 0  # samples whose combined loss was finite
+    nonfinite_val_batches = 0  # batches skipped because their loss was inf/nan
     total_samples = 0
     gpu_mem_before = get_gpu_memory_info()
     use_amp = precision != "fp32" and device.type == "cuda"
@@ -222,7 +224,8 @@ def evaluate(
                 logits_outcome, logits_move = model(positions, white_elo, black_elo)
 
             # Outcome loss
-            loss_outcome = criterion_outcome(logits_outcome, label)
+            # Losses in float32 for numerical safety under fp16
+            loss_outcome = criterion_outcome(logits_outcome.float(), label)
             batch_sz = label.size(0)
             loss_sum += loss_outcome.item() * batch_sz
 
@@ -231,9 +234,13 @@ def evaluate(
             if move_label is not None and criterion_move is not None:
                 valid_mask = (move_label >= 0)
                 if valid_mask.any():
-                    loss_move = criterion_move(logits_move[valid_mask], move_label[valid_mask])
+                    loss_move = criterion_move(logits_move[valid_mask].float(), move_label[valid_mask])
                     combined_loss = loss_outcome + multi_task_lambda * loss_move
-            combined_loss_sum += combined_loss.item() * batch_sz
+            if torch.isfinite(combined_loss):
+                combined_loss_sum += combined_loss.item() * batch_sz
+                combined_samples += batch_sz
+            else:
+                nonfinite_val_batches += 1
 
             total_samples += batch_sz
             preds = torch.argmax(logits_outcome, dim=1).cpu().numpy()
@@ -261,7 +268,9 @@ def evaluate(
     per_class_recall = recall_score(all_labels, all_preds, average=None, zero_division=0)
     conf_mat = confusion_matrix(all_labels, all_preds, labels=[0, 1, 2])
     avg_loss = loss_sum / total_samples if total_samples > 0 else float("nan")
-    avg_combined_loss = combined_loss_sum / total_samples if total_samples > 0 else float("nan")
+    avg_combined_loss = combined_loss_sum / combined_samples if combined_samples > 0 else float("nan")
+    if nonfinite_val_batches > 0:
+        print(f"  Validation: skipped {nonfinite_val_batches} batch(es) with non-finite combined loss")
 
     # Move metrics
     move_metrics: Dict[str, Any] = {
@@ -278,6 +287,7 @@ def evaluate(
         "confusion_matrix": conf_mat.tolist(),
         "val_loss": avg_loss,  # outcome loss only (backward compat)
         "val_combined_loss": avg_combined_loss,  # combined loss for checkpoint/early stopping
+        "val_nonfinite_batches": nonfinite_val_batches,
         "gpu_mem_allocated_mb": gpu_mem_after["allocated_mb"],
         "gpu_mem_reserved_mb": gpu_mem_after["reserved_mb"],
         **move_metrics,
@@ -659,6 +669,7 @@ def main() -> None:
             epoch_samples = 0
             grad_norm_sum = 0.0
             grad_norm_count = 0
+            skipped_nonfinite_steps = 0  # fp16 overflow steps (GradScaler skips them)
             gpu_mem_before = get_gpu_memory_info()
 
             for positions, white_elo, black_elo, label, move_label in train_loader:
@@ -693,13 +704,18 @@ def main() -> None:
                 if args.grad_clip > 0:
                     scaler.unscale_(optimizer)
                     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                    grad_norm_sum += grad_norm.item()
-                    grad_norm_count += 1
+                    if torch.isfinite(grad_norm):
+                        grad_norm_sum += grad_norm.item()
+                        grad_norm_count += 1
+                    else:
+                        skipped_nonfinite_steps += 1
                 scaler.step(optimizer)
                 scaler.update()
 
             epoch_train_loss = epoch_loss_sum / epoch_samples if epoch_samples > 0 else float("nan")
             avg_grad_norm = grad_norm_sum / grad_norm_count if grad_norm_count > 0 else 0.0
+            if skipped_nonfinite_steps > 0:
+                print(f"  Training: skipped {skipped_nonfinite_steps} step(s) with non-finite gradients (fp16 overflow)")
 
             # Close training dataset to free cached chunks (recreated each epoch)
             if hasattr(train_loader.dataset, 'close'):
