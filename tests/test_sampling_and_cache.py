@@ -285,7 +285,13 @@ class TestSamplingAndCache(unittest.TestCase):
             self.assertLessEqual(chunk_changes, chunks_in_epoch)
 
             # Also verify actual np.load calls during full DataLoader iteration with cache_size=1
-            with mock.patch("src.models.sequence_dataset.np.load", side_effect=counting_load):
+            # Only count chunk data loads (.npz files), not move label cache loads (.moves.npy)
+            def counting_chunk_load(file, *args, **kwargs):
+                if str(file).endswith(".npz"):
+                    load_calls.append(str(file))
+                return orig_np_load(file, *args, **kwargs)
+
+            with mock.patch("src.models.sequence_dataset.np.load", side_effect=counting_chunk_load):
                 for _ in train_loader:
                     pass
             self.assertLessEqual(len(load_calls), chunks_in_epoch)
