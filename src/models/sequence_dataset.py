@@ -7,25 +7,70 @@ from torch.utils.data import Dataset, Sampler
 import threading
 import os
 import chess
+import logging
 from src.data.board_encoder import encode_move
 
+# Sentinel value for "not yet computed" move labels
+MOVE_LABEL_UNCOMPUTED = -2
 
-def _precompute_move_labels(
+logger = logging.getLogger(__name__)
+
+
+def _get_move_cache_dir() -> pathlib.Path:
+    """Get the cache directory for move labels.
+
+    Priority:
+    1. MOVE_CACHE_DIR environment variable
+    2. /kaggle/working/move_cache (if exists, for Kaggle)
+    3. .move_cache/ in the repo (local development)
+    """
+    env_dir = os.environ.get("MOVE_CACHE_DIR")
+    if env_dir:
+        return pathlib.Path(env_dir)
+
+    kaggle_dir = pathlib.Path("/kaggle/working/move_cache")
+    if kaggle_dir.exists():
+        return kaggle_dir
+
+    # Local development: use .move_cache in repo
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    return repo_root / ".move_cache"
+
+
+def _make_cache_filename(chunk_path: pathlib.Path, window_len: int, stride: int) -> str:
+    """Create a cache filename that includes the path hash, window_len and stride to avoid collisions."""
+    import hashlib
+    path_key = hashlib.md5(str(chunk_path.resolve()).encode()).hexdigest()[:8]
+    return f"{chunk_path.stem}_{path_key}_w{window_len}_s{stride}.moves.npy"
+
+
+def _ensure_cache_dir(cache_dir: pathlib.Path) -> bool:
+    """Ensure cache directory exists. Returns True if successful."""
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        return True
+    except Exception as e:
+        logger.warning(f"Could not create move cache directory {cache_dir}: {e}")
+        return False
+
+
+def _load_or_init_move_labels(
     chunk_path: pathlib.Path,
     window_len: int,
     stride: int,
     chunk_data: Optional[Dict] = None,
     metadata: Optional["_ChunkMetadata"] = None,
 ) -> np.ndarray:
-    """Precompute move labels for all windows in a chunk and save to cache file.
+    """Load move labels from cache or initialize lazy array (filled with -2 sentinel).
 
-    Cache file: <chunk_path>.moves.npy (int32 array of shape [num_windows])
-    Returns the move labels array.
-
-    If chunk_data is provided, uses it instead of reloading the NPZ file.
-    If metadata is provided, uses it instead of reloading metadata.
+    Returns an int32 array of shape [num_windows] with values:
+    - >= 0: computed move label
+    - -1: no move available (derivation failed or no FEN)
+    - -2: not yet computed (lazy sentinel)
     """
-    cache_path = chunk_path.with_suffix(chunk_path.suffix + ".moves.npy")
+    cache_dir = _get_move_cache_dir()
+    cache_filename = _make_cache_filename(chunk_path, window_len, stride)
+    cache_path = cache_dir / cache_filename
 
     # Try to load existing cache
     if cache_path.exists():
@@ -35,53 +80,49 @@ def _precompute_move_labels(
             if metadata is None:
                 metadata = _ChunkMetadata(chunk_path, window_len, stride)
             if len(cached) == metadata.num_windows:
-                return cached
+                # Copy to writable array for lazy updates
+                return np.array(cached, copy=True)
         except Exception:
-            pass  # Fall through to recompute
+            pass  # Fall through to reinitialize
 
-    # Need to compute - use provided chunk_data or load from file
-    if chunk_data is None:
-        # Note: FEN strings require allow_pickle=True
-        data = np.load(chunk_path, allow_pickle=True)
-        order = np.lexsort((data["plies"], data["game_ids"]))
-
-        chunk_data = {
-            "tensors": data["tensors"],
-            "outcomes": data["outcomes"],
-            "white_elos": data["white_elos"],
-            "black_elos": data["black_elos"],
-            "order": order,
-            "handle": data,
-        }
-        if "fens" in data:
-            chunk_data["fens"] = data["fens"]
-        own_data = True
-    else:
-        own_data = False
-
-    # Get window starts - use provided metadata or create new
+    # Initialize lazy array with sentinel -2
     if metadata is None:
         metadata = _ChunkMetadata(chunk_path, window_len, stride)
-    window_starts = metadata.window_starts
     num_windows = metadata.num_windows
+    return np.full(num_windows, MOVE_LABEL_UNCOMPUTED, dtype=np.int32)
 
-    # Compute move labels for all windows
-    move_labels = np.empty(num_windows, dtype=np.int32)
-    from src.models.fast_move_derivation import derive_move_from_chunk_fast
 
-    for i in range(num_windows):
-        start_idx = int(window_starts[i])
-        move_labels[i] = derive_move_from_chunk_fast(chunk_data, start_idx, window_len)
+def _save_move_labels(
+    move_labels: np.ndarray,
+    chunk_path: pathlib.Path,
+    window_len: int,
+    stride: int,
+) -> bool:
+    """Save move labels to cache file. Returns True on success."""
+    cache_dir = _get_move_cache_dir()
+    if not _ensure_cache_dir(cache_dir):
+        logger.warning(f"Move cache directory not writable: {cache_dir}. Keeping labels in memory only.")
+        return False
 
-    # Save cache
+    cache_filename = _make_cache_filename(chunk_path, window_len, stride)
+    cache_path = cache_dir / cache_filename
+
     try:
         np.save(cache_path, move_labels)
-    except Exception:
-        pass  # Non-critical if save fails
+        return True
+    except Exception as e:
+        logger.warning(f"Failed to save move label cache to {cache_path}: {e}. Keeping labels in memory only.")
+        return False
 
-    if own_data:
-        chunk_data["handle"].close()
-    return move_labels
+
+def _compute_single_move_label(
+    chunk_data: Dict,
+    start_idx: int,
+    window_len: int,
+) -> int:
+    """Compute move label for a single window using fast derivation."""
+    from src.models.fast_move_derivation import derive_move_from_chunk_fast
+    return derive_move_from_chunk_fast(chunk_data, start_idx, window_len)
 
 
 def _load_or_compute_move_labels(
@@ -91,8 +132,69 @@ def _load_or_compute_move_labels(
     chunk_data: Optional[Dict] = None,
     metadata: Optional["_ChunkMetadata"] = None,
 ) -> np.ndarray:
-    """Load move labels from cache or compute if missing."""
-    return _precompute_move_labels(chunk_path, window_len, stride, chunk_data, metadata)
+    """Load move labels from cache or initialize lazy array.
+
+    This replaces the old eager precompute. The returned array is the
+    lazy array (may contain -2 sentinels). Individual labels are computed
+    on demand via _get_move_label_lazy.
+    """
+    return _load_or_init_move_labels(chunk_path, window_len, stride, chunk_data, metadata)
+
+
+# Batch disk writes: saving the whole cache after every single label would be
+# O(n^2) I/O on large chunks. Flush every this many newly computed labels.
+_SAVE_BATCH_SIZE = 512
+
+
+def _get_move_label_lazy(
+    move_labels: np.ndarray,
+    local_window_idx: int,
+    chunk_data: Dict,
+    window_len: int,
+    window_starts: np.ndarray,
+    chunk_path: pathlib.Path,
+    stride: int,
+    pending_count: Optional[Dict[str, int]] = None,
+) -> int:
+    """Get move label, computing it lazily if needed.
+
+    If the slot contains MOVE_LABEL_UNCOMPUTED (-2), computes the label and
+    stores it. The cache is saved every _SAVE_BATCH_SIZE new computations;
+    callers should call _flush_move_label_cache on close() to write the tail.
+    """
+    label = move_labels[local_window_idx]
+    if label != MOVE_LABEL_UNCOMPUTED:
+        return int(label)
+
+    # Compute on demand
+    start_idx = int(window_starts[local_window_idx])
+    label = _compute_single_move_label(chunk_data, start_idx, window_len)
+    move_labels[local_window_idx] = label
+
+    if pending_count is None:
+        pending_count = {}
+    key = str(chunk_path)
+    pending_count[key] = pending_count.get(key, 0) + 1
+    if pending_count[key] >= _SAVE_BATCH_SIZE:
+        pending_count[key] = 0
+        _save_move_labels(move_labels, chunk_path, window_len, stride)
+
+    return int(label)
+
+
+def _flush_move_label_cache(
+    move_labels_cache: Dict[int, np.ndarray],
+    chunk_paths: List[pathlib.Path],
+    window_len: int,
+    stride: int,
+) -> None:
+    """Write any pending (unsaved) move labels for a dataset's chunks."""
+    for chunk_idx, move_labels in move_labels_cache.items():
+        if MOVE_LABEL_UNCOMPUTED in np.unique(move_labels):
+            # Not fully computed - only save if we made progress
+            # (a fresh init array is all -2; save anything not all -2)
+            if np.any(move_labels != MOVE_LABEL_UNCOMPUTED):
+                _save_move_labels(move_labels, chunk_paths[chunk_idx], window_len, stride)
 
 
 class SequenceDataset(Dataset):
@@ -309,7 +411,8 @@ class _ChunkCache:
                 gc.collect()
 
             # Load new chunk - this FULLY DECOMPRESSES arrays into RAM
-            data = np.load(path, allow_pickle=False)
+            # Note: FEN strings require allow_pickle=True
+            data = np.load(path, allow_pickle=True)
             order = np.lexsort((data["plies"], data["game_ids"]))
             chunk_data = {
                 "tensors": data["tensors"],
@@ -420,8 +523,11 @@ class StreamingMultiChunkDataset(Dataset):
         # Cache for loaded chunk data
         self._cache = _ChunkCache(max_chunks=self.cache_size)
 
-        # Precomputed move labels cache (per chunk)
+        # Lazy move labels cache (per chunk) - initialized on demand
         self._move_labels_cache: Dict[int, np.ndarray] = {}
+
+        # Track pending unsaved move labels per chunk for batched disk writes
+        self._pending_save_counts: Dict[str, int] = {}
 
         # For deterministic sampling within chunks
         self._chunk_rng_states: Dict[int, np.random.Generator] = {}
@@ -490,13 +596,22 @@ class StreamingMultiChunkDataset(Dataset):
         black = float(chunk_data["black_elos"][start_idx])
         label = int(chunk_data["outcomes"][start_idx])
 
-        # Get move label from precomputed cache (computed once per chunk)
+        # Get move label from lazy cache (compute on demand)
         if chunk_idx not in self._move_labels_cache:
             self._move_labels_cache[chunk_idx] = _load_or_compute_move_labels(
                 self.chunk_paths[chunk_idx], self.window_len, self.stride, chunk_data,
                 self._chunk_metadata[chunk_idx]
             )
-        move_label = int(self._move_labels_cache[chunk_idx][local_window_idx])
+        move_label = _get_move_label_lazy(
+            self._move_labels_cache[chunk_idx],
+            local_window_idx,
+            chunk_data,
+            self.window_len,
+            metadata.window_starts,
+            self.chunk_paths[chunk_idx],
+            self.stride,
+            self._pending_save_counts
+        )
 
         positions = torch.from_numpy(np.array(pos_np))
         white_elo = torch.tensor(white, dtype=torch.float32)
@@ -516,7 +631,8 @@ class StreamingMultiChunkDataset(Dataset):
         ]
 
     def close(self):
-        """Explicitly close all cached chunks."""
+        """Explicitly close all cached chunks and flush pending move labels."""
+        _flush_move_label_cache(self._move_labels_cache, self.chunk_paths, self.window_len, self.stride)
         self._cache.clear()
 
 
@@ -714,8 +830,11 @@ class StreamingMultiChunkDatasetVal(Dataset):
         # Cache for loaded chunk data
         self._cache = _ChunkCache(max_chunks=self.cache_size)
 
-        # Precomputed move labels cache (per chunk)
+        # Lazy move labels cache (per chunk) - initialized on demand
         self._move_labels_cache: Dict[int, np.ndarray] = {}
+
+        # Track pending unsaved move labels per chunk for batched disk writes
+        self._pending_save_counts: Dict[str, int] = {}
 
     def __len__(self) -> int:
         return self._total_windows
@@ -760,13 +879,22 @@ class StreamingMultiChunkDatasetVal(Dataset):
         black = float(chunk_data["black_elos"][start_idx])
         label = int(chunk_data["outcomes"][start_idx])
 
-        # Get move label from precomputed cache (computed once per chunk)
+        # Get move label from lazy cache (compute on demand)
         if chunk_idx not in self._move_labels_cache:
             self._move_labels_cache[chunk_idx] = _load_or_compute_move_labels(
                 self.chunk_paths[chunk_idx], self.window_len, self.stride, chunk_data,
                 self._chunk_metadata[chunk_idx]
             )
-        move_label = int(self._move_labels_cache[chunk_idx][local_window_idx])
+        move_label = _get_move_label_lazy(
+            self._move_labels_cache[chunk_idx],
+            local_window_idx,
+            chunk_data,
+            self.window_len,
+            metadata.window_starts,
+            self.chunk_paths[chunk_idx],
+            self.stride,
+            self._pending_save_counts
+        )
 
         positions = torch.from_numpy(np.array(pos_np))
         white_elo = torch.tensor(white, dtype=torch.float32)
@@ -775,7 +903,8 @@ class StreamingMultiChunkDatasetVal(Dataset):
         return positions, white_elo, black_elo, label, move_label
 
     def close(self):
-        """Explicitly close all cached chunks."""
+        """Explicitly close all cached chunks and flush pending move labels."""
+        _flush_move_label_cache(self._move_labels_cache, self.chunk_paths, self.window_len, self.stride)
         self._cache.clear()
 
 
