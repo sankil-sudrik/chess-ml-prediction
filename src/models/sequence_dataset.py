@@ -37,11 +37,17 @@ def _get_move_cache_dir() -> pathlib.Path:
     return repo_root / ".move_cache"
 
 
-def _make_cache_filename(chunk_path: pathlib.Path, window_len: int, stride: int) -> str:
-    """Create a cache filename that includes the path hash, window_len and stride to avoid collisions."""
+def _make_cache_filename(chunk_path: pathlib.Path, window_len: int, stride: int, stat_info: Optional[os.stat_result] = None) -> str:
+    """Create a cache filename that includes the path hash, file size, mtime, window_len and stride to avoid collisions."""
     import hashlib
     path_key = hashlib.md5(str(chunk_path.resolve()).encode()).hexdigest()[:8]
-    return f"{chunk_path.stem}_{path_key}_w{window_len}_s{stride}.moves.npy"
+    if stat_info is not None:
+        file_info = f"{stat_info.st_size}_{stat_info.st_mtime_ns}"
+    else:
+        # Fallback for backward compatibility
+        stat_info = chunk_path.stat()
+        file_info = f"{stat_info.st_size}_{stat_info.st_mtime_ns}"
+    return f"{chunk_path.stem}_{path_key}_{file_info}_w{window_len}_s{stride}.moves.npy"
 
 
 def _ensure_cache_dir(cache_dir: pathlib.Path) -> bool:
@@ -69,7 +75,8 @@ def _load_or_init_move_labels(
     - -2: not yet computed (lazy sentinel)
     """
     cache_dir = _get_move_cache_dir()
-    cache_filename = _make_cache_filename(chunk_path, window_len, stride)
+    stat_info = chunk_path.stat()
+    cache_filename = _make_cache_filename(chunk_path, window_len, stride, stat_info)
     cache_path = cache_dir / cache_filename
 
     # Try to load existing cache
@@ -98,19 +105,32 @@ def _save_move_labels(
     window_len: int,
     stride: int,
 ) -> bool:
-    """Save move labels to cache file. Returns True on success."""
+    """Save move labels to cache file atomically. Returns True on success."""
     cache_dir = _get_move_cache_dir()
     if not _ensure_cache_dir(cache_dir):
         logger.warning(f"Move cache directory not writable: {cache_dir}. Keeping labels in memory only.")
         return False
 
-    cache_filename = _make_cache_filename(chunk_path, window_len, stride)
+    stat_info = chunk_path.stat()
+    cache_filename = _make_cache_filename(chunk_path, window_len, stride, stat_info)
     cache_path = cache_dir / cache_filename
 
+    # Write to temp file first, then atomically replace
+    # np.save appends .npy if not present, so temp path must end with .npy
+    import os
+    temp_name = f"{cache_path.stem}.tmp.{os.getpid()}.npy"
+    temp_path = cache_dir / temp_name
     try:
-        np.save(cache_path, move_labels)
+        np.save(temp_path, move_labels)
+        os.replace(temp_path, cache_path)
         return True
     except Exception as e:
+        # Clean up temp file on failure
+        try:
+            if temp_path.exists():
+                temp_path.unlink()
+        except Exception:
+            pass
         logger.warning(f"Failed to save move label cache to {cache_path}: {e}. Keeping labels in memory only.")
         return False
 
@@ -142,8 +162,10 @@ def _load_or_compute_move_labels(
 
 
 # Batch disk writes: saving the whole cache after every single label would be
-# O(n^2) I/O on large chunks. Flush every this many newly computed labels.
+# O(n^2) I/O on large chunks. Save based on time interval or larger batch size.
 _SAVE_BATCH_SIZE = 512
+_SAVE_TIME_INTERVAL = 60.0  # seconds
+_SAVE_WINDOW_FRACTION = 0.05  # 1/20 of chunk's windows
 
 
 def _get_move_label_lazy(
@@ -155,13 +177,17 @@ def _get_move_label_lazy(
     chunk_path: pathlib.Path,
     stride: int,
     pending_count: Optional[Dict[str, int]] = None,
+    last_save_time: Optional[Dict[str, float]] = None,
 ) -> int:
     """Get move label, computing it lazily if needed.
 
     If the slot contains MOVE_LABEL_UNCOMPUTED (-2), computes the label and
-    stores it. The cache is saved every _SAVE_BATCH_SIZE new computations;
-    callers should call _flush_move_label_cache on close() to write the tail.
+    stores it. The cache is saved when either:
+    - _SAVE_TIME_INTERVAL seconds have passed since last save, OR
+    - _SAVE_WINDOW_FRACTION of the chunk's windows have been newly computed
+    Callers should call _flush_move_label_cache on close() to write the tail.
     """
+    import time
     label = move_labels[local_window_idx]
     if label != MOVE_LABEL_UNCOMPUTED:
         return int(label)
@@ -173,10 +199,25 @@ def _get_move_label_lazy(
 
     if pending_count is None:
         pending_count = {}
+    if last_save_time is None:
+        last_save_time = {}
     key = str(chunk_path)
     pending_count[key] = pending_count.get(key, 0) + 1
-    if pending_count[key] >= _SAVE_BATCH_SIZE:
+
+    # Determine save threshold based on chunk size
+    chunk_num_windows = len(move_labels)
+    save_threshold = max(_SAVE_BATCH_SIZE, int(chunk_num_windows * _SAVE_WINDOW_FRACTION))
+
+    now = time.time()
+    # Initialize last_save_time to now on first access to avoid immediate save
+    if key not in last_save_time:
+        last_save_time[key] = now
+    last_time = last_save_time[key]
+    time_elapsed = now - last_time
+
+    if pending_count[key] >= save_threshold or time_elapsed >= _SAVE_TIME_INTERVAL:
         pending_count[key] = 0
+        last_save_time[key] = now
         _save_move_labels(move_labels, chunk_path, window_len, stride)
 
     return int(label)
@@ -190,11 +231,12 @@ def _flush_move_label_cache(
 ) -> None:
     """Write any pending (unsaved) move labels for a dataset's chunks."""
     for chunk_idx, move_labels in move_labels_cache.items():
-        if MOVE_LABEL_UNCOMPUTED in np.unique(move_labels):
-            # Not fully computed - only save if we made progress
-            # (a fresh init array is all -2; save anything not all -2)
-            if np.any(move_labels != MOVE_LABEL_UNCOMPUTED):
-                _save_move_labels(move_labels, chunk_paths[chunk_idx], window_len, stride)
+        has_uncomputed = MOVE_LABEL_UNCOMPUTED in np.unique(move_labels)
+        has_computed = np.any(move_labels != MOVE_LABEL_UNCOMPUTED)
+        if has_computed:
+            # Save if we made any progress (fresh init array is all -2)
+            # This covers both partially computed and fully computed cases
+            _save_move_labels(move_labels, chunk_paths[chunk_idx], window_len, stride)
 
 
 class SequenceDataset(Dataset):
@@ -533,6 +575,12 @@ class StreamingMultiChunkDataset(Dataset):
         # Track pending unsaved move labels per chunk for batched disk writes
         self._pending_save_counts: Dict[str, int] = {}
 
+        # Track last save time per chunk for time-based save policy
+        self._last_save_times: Dict[str, float] = {}
+
+        # Track last save time per chunk for time-based save policy
+        self._last_save_times: Dict[str, float] = {}
+
         # For deterministic sampling within chunks
         self._chunk_rng_states: Dict[int, np.random.Generator] = {}
 
@@ -614,7 +662,8 @@ class StreamingMultiChunkDataset(Dataset):
             metadata.window_starts,
             self.chunk_paths[chunk_idx],
             self.stride,
-            self._pending_save_counts
+            self._pending_save_counts,
+            self._last_save_times
         )
 
         positions = torch.from_numpy(np.array(pos_np))
@@ -840,6 +889,9 @@ class StreamingMultiChunkDatasetVal(Dataset):
         # Track pending unsaved move labels per chunk for batched disk writes
         self._pending_save_counts: Dict[str, int] = {}
 
+        # Track last save time per chunk for time-based save policy
+        self._last_save_times: Dict[str, float] = {}
+
     def __len__(self) -> int:
         return self._total_windows
 
@@ -897,7 +949,8 @@ class StreamingMultiChunkDatasetVal(Dataset):
             metadata.window_starts,
             self.chunk_paths[chunk_idx],
             self.stride,
-            self._pending_save_counts
+            self._pending_save_counts,
+            self._last_save_times
         )
 
         positions = torch.from_numpy(np.array(pos_np))
