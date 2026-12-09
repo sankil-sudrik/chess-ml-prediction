@@ -10,91 +10,6 @@ import chess
 from src.data.board_encoder import encode_move
 
 
-def _precompute_move_labels(
-    chunk_path: pathlib.Path,
-    window_len: int,
-    stride: int,
-    chunk_data: Optional[Dict] = None,
-    metadata: Optional["_ChunkMetadata"] = None,
-) -> np.ndarray:
-    """Precompute move labels for all windows in a chunk and save to cache file.
-
-    Cache file: <chunk_path>.moves.npy (int32 array of shape [num_windows])
-    Returns the move labels array.
-
-    If chunk_data is provided, uses it instead of reloading the NPZ file.
-    If metadata is provided, uses it instead of reloading metadata.
-    """
-    cache_path = chunk_path.with_suffix(chunk_path.suffix + ".moves.npy")
-
-    # Try to load existing cache
-    if cache_path.exists():
-        try:
-            cached = np.load(cache_path, mmap_mode='r')
-            # Verify length matches expected windows
-            if metadata is None:
-                metadata = _ChunkMetadata(chunk_path, window_len, stride)
-            if len(cached) == metadata.num_windows:
-                return cached
-        except Exception:
-            pass  # Fall through to recompute
-
-    # Need to compute - use provided chunk_data or load from file
-    if chunk_data is None:
-        # Note: FEN strings require allow_pickle=True
-        data = np.load(chunk_path, allow_pickle=True)
-        order = np.lexsort((data["plies"], data["game_ids"]))
-
-        chunk_data = {
-            "tensors": data["tensors"],
-            "outcomes": data["outcomes"],
-            "white_elos": data["white_elos"],
-            "black_elos": data["black_elos"],
-            "order": order,
-            "handle": data,
-        }
-        if "fens" in data:
-            chunk_data["fens"] = data["fens"]
-        own_data = True
-    else:
-        own_data = False
-
-    # Get window starts - use provided metadata or create new
-    if metadata is None:
-        metadata = _ChunkMetadata(chunk_path, window_len, stride)
-    window_starts = metadata.window_starts
-    num_windows = metadata.num_windows
-
-    # Compute move labels for all windows
-    move_labels = np.empty(num_windows, dtype=np.int32)
-    from src.models.fast_move_derivation import derive_move_from_chunk_fast
-
-    for i in range(num_windows):
-        start_idx = int(window_starts[i])
-        move_labels[i] = derive_move_from_chunk_fast(chunk_data, start_idx, window_len)
-
-    # Save cache
-    try:
-        np.save(cache_path, move_labels)
-    except Exception:
-        pass  # Non-critical if save fails
-
-    if own_data:
-        chunk_data["handle"].close()
-    return move_labels
-
-
-def _load_or_compute_move_labels(
-    chunk_path: pathlib.Path,
-    window_len: int,
-    stride: int,
-    chunk_data: Optional[Dict] = None,
-    metadata: Optional["_ChunkMetadata"] = None,
-) -> np.ndarray:
-    """Load move labels from cache or compute if missing."""
-    return _precompute_move_labels(chunk_path, window_len, stride, chunk_data, metadata)
-
-
 class SequenceDataset(Dataset):
     """Dataset that yields fixed‑length chronological windows of board tensors.
 
@@ -255,6 +170,21 @@ class _ChunkMetadata:
         return self._window_starts
 
 
+# Process-wide memo: scanning a chunk's metadata decompresses game_ids and plies,
+# which is slow. Datasets are rebuilt every epoch, so reuse one scan per chunk.
+_CHUNK_METADATA_MEMO: Dict[tuple, "_ChunkMetadata"] = {}
+
+
+def _get_chunk_metadata(path: pathlib.Path, window_len: int, stride: int) -> "_ChunkMetadata":
+    path = pathlib.Path(path)
+    key = (str(path), path.stat().st_mtime_ns, int(window_len), int(stride))
+    meta = _CHUNK_METADATA_MEMO.get(key)
+    if meta is None:
+        meta = _ChunkMetadata(path, window_len, stride)
+        _CHUNK_METADATA_MEMO[key] = meta
+    return meta
+
+
 class _ChunkCache:
     """Thread-safe LRU cache for chunk data with bounded size.
 
@@ -389,7 +319,7 @@ class StreamingMultiChunkDataset(Dataset):
         for path in self.chunk_paths:
             if not path.is_file():
                 raise FileNotFoundError(f"Chunk not found: {path}")
-            metadata = _ChunkMetadata(path, self.window_len, self.stride)
+            metadata = _get_chunk_metadata(path, self.window_len, self.stride)
             self._chunk_metadata.append(metadata)
             self._chunk_window_counts.append(metadata.num_windows)
             self._total_windows += metadata.num_windows
@@ -404,9 +334,6 @@ class StreamingMultiChunkDataset(Dataset):
 
         # Cache for loaded chunk data
         self._cache = _ChunkCache(max_chunks=self.cache_size)
-
-        # Precomputed move labels cache (per chunk)
-        self._move_labels_cache: Dict[int, np.ndarray] = {}
 
         # For deterministic sampling within chunks
         self._chunk_rng_states: Dict[int, np.random.Generator] = {}
@@ -475,13 +402,8 @@ class StreamingMultiChunkDataset(Dataset):
         black = float(chunk_data["black_elos"][start_idx])
         label = int(chunk_data["outcomes"][start_idx])
 
-        # Get move label from precomputed cache (computed once per chunk)
-        if chunk_idx not in self._move_labels_cache:
-            self._move_labels_cache[chunk_idx] = _load_or_compute_move_labels(
-                self.chunk_paths[chunk_idx], self.window_len, self.stride, chunk_data,
-                self._chunk_metadata[chunk_idx]
-            )
-        move_label = int(self._move_labels_cache[chunk_idx][local_window_idx])
+        # Derive move label from the move following the window
+        move_label = _derive_move_label_from_chunk(chunk_data, start_idx, self.window_len)
 
         positions = torch.from_numpy(np.array(pos_np))
         white_elo = torch.tensor(white, dtype=torch.float32)
@@ -525,6 +447,7 @@ class StreamingSampler(Sampler[int]):
         epoch: int = 0,
         seed: int = 42,
         sample_frac: float = 1.0,
+        chunks_per_epoch: Optional[int] = None,
     ):
         if not (0.0 < sample_frac <= 1.0):
             raise ValueError(f"sample_frac must be in (0.0, 1.0], got {sample_frac}")
@@ -532,6 +455,9 @@ class StreamingSampler(Sampler[int]):
         self.epoch = epoch
         self.base_seed = seed
         self.sample_frac = float(sample_frac)
+        # When set (and sample_frac < 1.0), each epoch reads only this many randomly
+        # chosen chunks. Unpacking a chunk is the main cost, so this bounds it per epoch.
+        self.chunks_per_epoch = None if chunks_per_epoch is None else int(chunks_per_epoch)
         self._total_windows = len(dataset)
         if self._total_windows == 0:
             self.num_samples = 0
@@ -552,17 +478,26 @@ class StreamingSampler(Sampler[int]):
             return iter([])
 
         if self.sample_frac < 1.0:
-            # Allocate self.num_samples proportionally across chunks (largest-remainder method)
-            exact_counts = [c * self.num_samples / total for c in chunk_counts]
-            per_chunk_k = [int(math.floor(x)) for x in exact_counts]
-            remainder = self.num_samples - sum(per_chunk_k)
+            # Choose which chunks this epoch reads (random per epoch, seeded)
+            n_chunks = len(chunk_counts)
+            if self.chunks_per_epoch is not None and self.chunks_per_epoch < n_chunks:
+                active = sorted(rng.choice(n_chunks, size=self.chunks_per_epoch, replace=False).tolist())
+            else:
+                active = list(range(n_chunks))
+
+            active_total = sum(chunk_counts[ci] for ci in active)
+            if active_total == 0:
+                return iter([])
+            # Never ask for more windows than the chosen chunks contain
+            target = min(self.num_samples, active_total)
+
+            # Allocate target across the active chunks (largest-remainder method)
+            exact = {ci: chunk_counts[ci] * target / active_total for ci in active}
+            per_chunk_k = {ci: int(math.floor(exact[ci])) for ci in active}
+            remainder = target - sum(per_chunk_k.values())
             if remainder > 0:
-                remainders = sorted(
-                    range(len(chunk_counts)),
-                    key=lambda ci: (exact_counts[ci] - per_chunk_k[ci], -ci),
-                    reverse=True,
-                )
-                for ci in remainders[:remainder]:
+                order_r = sorted(active, key=lambda ci: (exact[ci] - per_chunk_k[ci], -ci), reverse=True)
+                for ci in order_r[:remainder]:
                     if per_chunk_k[ci] < chunk_counts[ci]:
                         per_chunk_k[ci] += 1
 
@@ -573,7 +508,7 @@ class StreamingSampler(Sampler[int]):
                 running += c
 
             # Shuffle chunk order each epoch, then emit shuffled windows per chunk contiguously
-            chunk_order = rng.permutation(len(chunk_counts))
+            chunk_order = rng.permutation(active)
             indices: List[int] = []
             for ci in chunk_order:
                 k = per_chunk_k[ci]
@@ -672,7 +607,7 @@ class StreamingMultiChunkDatasetVal(Dataset):
         for path in self.chunk_paths:
             if not path.is_file():
                 raise FileNotFoundError(f"Chunk not found: {path}")
-            metadata = _ChunkMetadata(path, self.window_len, self.stride)
+            metadata = _get_chunk_metadata(path, self.window_len, self.stride)
             self._chunk_metadata.append(metadata)
             self._chunk_window_counts.append(metadata.num_windows)
             self._chunk_offsets.append(offset)
@@ -685,9 +620,6 @@ class StreamingMultiChunkDatasetVal(Dataset):
 
         # Cache for loaded chunk data
         self._cache = _ChunkCache(max_chunks=self.cache_size)
-
-        # Precomputed move labels cache (per chunk)
-        self._move_labels_cache: Dict[int, np.ndarray] = {}
 
     def __len__(self) -> int:
         return self._total_windows
@@ -732,13 +664,8 @@ class StreamingMultiChunkDatasetVal(Dataset):
         black = float(chunk_data["black_elos"][start_idx])
         label = int(chunk_data["outcomes"][start_idx])
 
-        # Get move label from precomputed cache (computed once per chunk)
-        if chunk_idx not in self._move_labels_cache:
-            self._move_labels_cache[chunk_idx] = _load_or_compute_move_labels(
-                self.chunk_paths[chunk_idx], self.window_len, self.stride, chunk_data,
-                self._chunk_metadata[chunk_idx]
-            )
-        move_label = int(self._move_labels_cache[chunk_idx][local_window_idx])
+        # Derive move label from the move following the window
+        move_label = _derive_move_label_from_chunk(chunk_data, start_idx, self.window_len)
 
         positions = torch.from_numpy(np.array(pos_np))
         white_elo = torch.tensor(white, dtype=torch.float32)
