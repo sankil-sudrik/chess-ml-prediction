@@ -445,7 +445,11 @@ class _ChunkCache:
             gc.collect()
 
     def __del__(self):
-        self.clear()
+        # During interpreter shutdown, modules may be None; avoid ImportError
+        try:
+            self.clear()
+        except Exception:
+            pass
 
 
 def _derive_move_label_from_chunk(chunk_data: Dict, window_start_idx: int, window_len: int = 1) -> int:
