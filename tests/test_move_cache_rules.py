@@ -83,12 +83,12 @@ class TestDerivationCount:
             original_get_lazy = sequence_dataset._get_move_label_lazy
 
             def counting_get_lazy(move_labels, local_window_idx, chunk_data, window_len,
-                                  window_starts, chunk_path, stride, pending_count=None):
+                                  window_starts, chunk_path, stride, pending_count=None, last_save_time=None):
                 nonlocal call_count
                 if move_labels[local_window_idx] == sequence_dataset.MOVE_LABEL_UNCOMPUTED:
                     call_count += 1
                 return original_get_lazy(move_labels, local_window_idx, chunk_data, window_len,
-                                         window_starts, chunk_path, stride, pending_count)
+                                         window_starts, chunk_path, stride, pending_count, last_save_time)
 
             sequence_dataset._get_move_label_lazy = counting_get_lazy
 
@@ -173,22 +173,31 @@ class TestCacheFolderRules:
 
 
 class TestReadOnlyCacheFolder:
-    """Test that read-only cache folder doesn't crash training and logs one warning."""
+    """Test that cache write failures don't crash training and log warnings."""
 
-    def test_read_only_cache_folder_logs_warning_and_continues(self, caplog, monkeypatch):
-        """If cache folder cannot be written, training-style reads still return correct labels and log exactly one warning."""
+    def test_cache_write_failure_logs_warning_and_continues(self, caplog, monkeypatch):
+        """If np.save fails, training-style reads still return correct labels and log exactly one warning."""
         with tempfile.TemporaryDirectory() as tmpdir:
             chunk_path = pathlib.Path(tmpdir) / "test_chunk.npz"
             _make_synthetic_npz(chunk_path, num_games=2, plies_per_game=10)
 
-            # Create a read-only cache directory
             cache_dir = pathlib.Path(tmpdir) / "move_cache"
             cache_dir.mkdir()
-            # Make it read-only (on Windows, this is different)
-            if sys.platform != "win32":
-                os.chmod(cache_dir, stat.S_IRUSR | stat.S_IXUSR)  # read and execute only
-
             monkeypatch.setenv("MOVE_CACHE_DIR", str(cache_dir))
+
+            # Make np.save raise OSError for the cache path
+            import src.models.sequence_dataset as seq_ds
+            original_save = seq_ds.np.save
+
+            def failing_save(path, *args, **kwargs):
+                # Only fail for cache files, not for the test's own np.save calls
+                # Temp files end with .moves.tmp.{pid}.npy, final files end with .moves.npy
+                path_str = str(path)
+                if ".moves." in path_str and (path_str.endswith(".moves.npy") or ".moves.tmp." in path_str):
+                    raise OSError("Simulated disk write failure")
+                return original_save(path, *args, **kwargs)
+
+            monkeypatch.setattr(seq_ds.np, "save", failing_save)
 
             # Set up logging capture
             caplog.set_level(logging.WARNING, logger="src.models.sequence_dataset")
@@ -203,17 +212,17 @@ class TestReadOnlyCacheFolder:
             assert positions is not None
             assert isinstance(move_label, int)
 
-            # Close dataset
+            # Close dataset (triggers flush)
             ds.close()
+
+            # Restore np.save
+            monkeypatch.setattr(seq_ds.np, "save", original_save)
 
             # Check that exactly one warning was logged about cache write failure
             warning_messages = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
             cache_warnings = [msg for msg in warning_messages if "cache" in msg.lower() and ("write" in msg.lower() or "save" in msg.lower() or "writable" in msg.lower())]
 
-            # On Windows, read-only directories may still allow writes, so this test documents expected behavior
-            # On Unix, we expect exactly one warning
-            if sys.platform != "win32":
-                assert len(cache_warnings) == 1, f"Expected 1 cache warning, got {len(cache_warnings)}: {cache_warnings}"
+            assert len(cache_warnings) == 1, f"Expected 1 cache warning, got {len(cache_warnings)}: {cache_warnings}"
 
     def test_cache_filename_includes_window_len_and_stride(self):
         """Cache filename should include window_len and stride to avoid collisions."""
@@ -274,6 +283,128 @@ class TestCacheFilenameCollision:
             # Should have two different cache files
             cache_files = list(cache_dir.glob("*.moves.npy"))
             assert len(cache_files) == 2, f"Expected 2 cache files, got {len(cache_files)}: {[f.name for f in cache_files]}"
+
+
+class TestCacheKeyChangeDetection:
+    """Test that cache key detects when chunk file is regenerated with different content."""
+
+    def test_cache_invalidated_on_chunk_change(self, monkeypatch):
+        """If a chunk file is rewritten with different FENs but same window count, cache should be recomputed."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            chunk_path = pathlib.Path(tmpdir) / "test_chunk.npz"
+
+            # Create initial chunk with first set of games
+            _make_synthetic_npz(chunk_path, num_games=2, plies_per_game=12)
+
+            cache_dir = pathlib.Path(tmpdir) / "move_cache"
+            cache_dir.mkdir()
+            monkeypatch.setenv("MOVE_CACHE_DIR", str(cache_dir))
+
+            # Create dataset and access windows to populate cache
+            ds = StreamingMultiChunkDataset([chunk_path], window_len=4, stride=1, cache_size=1)
+            original_labels = []
+            for i in range(len(ds)):
+                _, _, _, _, move_label = ds[i]
+                original_labels.append(move_label)
+            ds.close()
+
+            # Verify cache file exists
+            cache_files = list(cache_dir.glob("*.moves.npy"))
+            assert len(cache_files) == 1
+            original_cache_stat = cache_files[0].stat()
+            original_cache_mtime = original_cache_stat.st_mtime_ns
+
+            # Rewrite chunk with DIFFERENT FENs but same window count
+            import time
+            time.sleep(0.01)  # Ensure mtime changes
+            _make_synthetic_npz(chunk_path, num_games=2, plies_per_game=12)  # Different random games
+
+            # Create new dataset with same parameters - should recompute because mtime changed
+            ds2 = StreamingMultiChunkDataset([chunk_path], window_len=4, stride=1, cache_size=1)
+            new_labels = []
+            for i in range(len(ds2)):
+                _, _, _, _, move_label = ds2[i]
+                new_labels.append(move_label)
+            ds2.close()
+
+            # Labels should be different (new cache computed)
+            assert new_labels != original_labels, "Cache should have been invalidated when chunk file changed"
+
+            # New cache file should have been created (different mtime in filename)
+            cache_files = list(cache_dir.glob("*.moves.npy"))
+            # Should have either 1 file (overwritten) or 2 files (old + new)
+            # But the labels accessed should be from the new cache
+            assert len(cache_files) >= 1
+
+
+class TestAtomicWrites:
+    """Test that cache writes are atomic (no partial files left behind)."""
+
+    def test_atomic_write_no_temp_files_left(self, monkeypatch):
+        """Two sequential saves of different arrays leave one valid file equal to the last array, no temp files."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            chunk_path = pathlib.Path(tmpdir) / "test_chunk.npz"
+            _make_synthetic_npz(chunk_path, num_games=2, plies_per_game=12)
+
+            cache_dir = pathlib.Path(tmpdir) / "move_cache"
+            cache_dir.mkdir()
+            monkeypatch.setenv("MOVE_CACHE_DIR", str(cache_dir))
+
+            from src.models.sequence_dataset import _save_move_labels, _load_or_init_move_labels
+
+            # Create initial labels array
+            labels1 = np.array([1, 2, 3, 4, 5], dtype=np.int32)
+            labels2 = np.array([10, 20, 30, 40, 50], dtype=np.int32)
+
+            # Save first array
+            _save_move_labels(labels1, chunk_path, 4, 1)
+
+            # Save second array (simulating another worker saving)
+            _save_move_labels(labels2, chunk_path, 4, 1)
+
+            # Check final file equals labels2
+            cache_files = list(cache_dir.glob("*.moves.npy"))
+            assert len(cache_files) == 1, f"Expected 1 cache file, got {len(cache_files)}"
+            final_labels = np.load(cache_files[0])
+            assert np.array_equal(final_labels, labels2), "Final cache should equal last saved array"
+
+            # Check no temp files left
+            temp_files = list(cache_dir.glob("*.tmp.*"))
+            assert len(temp_files) == 0, f"Temp files left behind: {[f.name for f in temp_files]}"
+
+    def test_atomic_write_failure_cleans_temp(self, monkeypatch):
+        """If np.save fails, temp file is cleaned up."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            chunk_path = pathlib.Path(tmpdir) / "test_chunk.npz"
+            _make_synthetic_npz(chunk_path, num_games=2, plies_per_game=12)
+
+            cache_dir = pathlib.Path(tmpdir) / "move_cache"
+            cache_dir.mkdir()
+            monkeypatch.setenv("MOVE_CACHE_DIR", str(cache_dir))
+
+            from src.models.sequence_dataset import _save_move_labels
+
+            # Make np.save fail
+            import src.models.sequence_dataset as seq_ds
+            original_save = np.save
+
+            def failing_save(*args, **kwargs):
+                raise OSError("Simulated disk full")
+
+            monkeypatch.setattr(np, "save", failing_save)
+
+            labels = np.array([1, 2, 3], dtype=np.int32)
+            result = _save_move_labels(labels, chunk_path, 4, 1)
+
+            # Restore np.save
+            monkeypatch.setattr(seq_ds.np, "save", original_save)
+
+            # Should return False
+            assert result is False
+
+            # No temp files should remain
+            temp_files = list(cache_dir.glob("*.tmp.*"))
+            assert len(temp_files) == 0, f"Temp files left behind after failure: {[f.name for f in temp_files]}"
 
 
 if __name__ == "__main__":
