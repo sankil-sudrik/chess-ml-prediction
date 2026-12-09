@@ -67,7 +67,7 @@ class TestSequenceDataset(unittest.TestCase):
         self.assertEqual(len(ds), 5)
         # Verify that each window belongs to a single game and respects ordering
         for idx in range(len(ds)):
-            positions, white, black, label = ds[idx]
+            positions, white, black, label, move_label = ds[idx]
             # positions shape should be (window_len, 8, 8, 18)
             self.assertEqual(positions.shape, (self.window_len, 8, 8, 18))
             self.assertTrue(isinstance(positions, torch.Tensor))
@@ -75,6 +75,8 @@ class TestSequenceDataset(unittest.TestCase):
             self.assertTrue(isinstance(white, torch.Tensor) and white.numel() == 1)
             self.assertTrue(isinstance(black, torch.Tensor) and black.numel() == 1)
             self.assertTrue(isinstance(label, torch.Tensor) and label.numel() == 1)
+            # move_label should be an int (either -1 or a valid move ID)
+            self.assertTrue(isinstance(move_label, int))
             # Check that the rating values correspond to the first position of the window
             # (by construction they are constant within a game)
             first_idx = ds._windows[idx][0]

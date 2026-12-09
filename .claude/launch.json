@@ -1,0 +1,10 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "kaggle-dataset",
+      "url": "https://www.kaggle.com/datasets/sankilsudrik/chess-ml-processed-chunks",
+      "port": 443
+    }
+  ]
+}
