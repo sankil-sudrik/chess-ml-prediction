@@ -406,6 +406,8 @@ def create_dataloaders(
     seed: int = 42,
     train_sample_frac: float = 1.0,
     val_max_windows: Optional[int] = 200000,
+    train_chunks_per_epoch: Optional[int] = None,
+    val_num_chunks: Optional[int] = None,
 ) -> tuple[DataLoader, DataLoader]:
     """Create train and validation dataloaders with streaming datasets."""
     # Train pipeline holds only one training chunk in memory at a time
@@ -420,6 +422,7 @@ def create_dataloaders(
         epoch=epoch,
         seed=seed,
         sample_frac=train_sample_frac,
+        chunks_per_epoch=train_chunks_per_epoch,
     )
     train_loader = DataLoader(
         train_dataset,
@@ -429,6 +432,12 @@ def create_dataloaders(
         pin_memory=torch.cuda.is_available(),
         drop_last=False,
     )
+
+    # Validation uses a fixed set of chunks chosen once from the seed (same every epoch)
+    if val_num_chunks is not None and val_num_chunks < len(val_chunks):
+        pick_rng = np.random.default_rng(seed)
+        picked = sorted(pick_rng.choice(len(val_chunks), size=int(val_num_chunks), replace=False).tolist())
+        val_chunks = [val_chunks[i] for i in picked]
 
     # Validation dataset (sequential, fixed subset up to val_max_windows)
     val_dataset = StreamingMultiChunkDatasetVal(
@@ -478,6 +487,8 @@ def main() -> None:
     parser.add_argument("--precision", type=str, default="auto", choices=["auto", "fp32", "fp16", "bf16"], help="Mixed precision mode")
     parser.add_argument("--train_sample_frac", type=float, default=0.10, help="Fraction of train windows to sample each epoch (0.0, 1.0]")
     parser.add_argument("--val_max_windows", type=int, default=200000, help="Maximum number of validation windows to evaluate per epoch")
+    parser.add_argument("--train_chunks_per_epoch", type=int, default=10, help="Number of randomly chosen train chunks read per epoch (0 = all chunks)")
+    parser.add_argument("--val_num_chunks", type=int, default=20, help="Number of fixed validation chunks used for evaluation (0 = all chunks)")
     args = parser.parse_args()
 
     if not (0.0 < args.train_sample_frac <= 1.0):
@@ -540,6 +551,8 @@ def main() -> None:
         seed=args.seed,
         train_sample_frac=args.train_sample_frac,
         val_max_windows=args.val_max_windows,
+        train_chunks_per_epoch=(args.train_chunks_per_epoch or None),
+        val_num_chunks=(args.val_num_chunks or None),
     )
 
     model = SequenceOutcomeModel().to(device)
@@ -616,6 +629,8 @@ def main() -> None:
                     seed=args.seed,
                     train_sample_frac=args.train_sample_frac,
                     val_max_windows=args.val_max_windows,
+                    train_chunks_per_epoch=(args.train_chunks_per_epoch or None),
+                    val_num_chunks=(args.val_num_chunks or None),
                 )
             else:
                 # For first epoch, only create val_loader (train_loader already exists)
@@ -631,6 +646,8 @@ def main() -> None:
                     seed=args.seed,
                     train_sample_frac=args.train_sample_frac,
                     val_max_windows=args.val_max_windows,
+                    train_chunks_per_epoch=(args.train_chunks_per_epoch or None),
+                    val_num_chunks=(args.val_num_chunks or None),
                 )[1]
 
             # Initialize GradScaler for mixed precision
