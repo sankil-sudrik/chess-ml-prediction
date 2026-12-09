@@ -432,6 +432,7 @@ class StreamingSampler(Sampler[int]):
         epoch: int = 0,
         seed: int = 42,
         sample_frac: float = 1.0,
+        chunks_per_epoch: Optional[int] = None,
     ):
         if not (0.0 < sample_frac <= 1.0):
             raise ValueError(f"sample_frac must be in (0.0, 1.0], got {sample_frac}")
@@ -439,6 +440,9 @@ class StreamingSampler(Sampler[int]):
         self.epoch = epoch
         self.base_seed = seed
         self.sample_frac = float(sample_frac)
+        # When set (and sample_frac < 1.0), each epoch reads only this many randomly
+        # chosen chunks. Unpacking a chunk is the main cost, so this bounds it per epoch.
+        self.chunks_per_epoch = None if chunks_per_epoch is None else int(chunks_per_epoch)
         self._total_windows = len(dataset)
         if self._total_windows == 0:
             self.num_samples = 0
@@ -459,17 +463,26 @@ class StreamingSampler(Sampler[int]):
             return iter([])
 
         if self.sample_frac < 1.0:
-            # Allocate self.num_samples proportionally across chunks (largest-remainder method)
-            exact_counts = [c * self.num_samples / total for c in chunk_counts]
-            per_chunk_k = [int(math.floor(x)) for x in exact_counts]
-            remainder = self.num_samples - sum(per_chunk_k)
+            # Choose which chunks this epoch reads (random per epoch, seeded)
+            n_chunks = len(chunk_counts)
+            if self.chunks_per_epoch is not None and self.chunks_per_epoch < n_chunks:
+                active = sorted(rng.choice(n_chunks, size=self.chunks_per_epoch, replace=False).tolist())
+            else:
+                active = list(range(n_chunks))
+
+            active_total = sum(chunk_counts[ci] for ci in active)
+            if active_total == 0:
+                return iter([])
+            # Never ask for more windows than the chosen chunks contain
+            target = min(self.num_samples, active_total)
+
+            # Allocate target across the active chunks (largest-remainder method)
+            exact = {ci: chunk_counts[ci] * target / active_total for ci in active}
+            per_chunk_k = {ci: int(math.floor(exact[ci])) for ci in active}
+            remainder = target - sum(per_chunk_k.values())
             if remainder > 0:
-                remainders = sorted(
-                    range(len(chunk_counts)),
-                    key=lambda ci: (exact_counts[ci] - per_chunk_k[ci], -ci),
-                    reverse=True,
-                )
-                for ci in remainders[:remainder]:
+                order_r = sorted(active, key=lambda ci: (exact[ci] - per_chunk_k[ci], -ci), reverse=True)
+                for ci in order_r[:remainder]:
                     if per_chunk_k[ci] < chunk_counts[ci]:
                         per_chunk_k[ci] += 1
 
@@ -480,7 +493,7 @@ class StreamingSampler(Sampler[int]):
                 running += c
 
             # Shuffle chunk order each epoch, then emit shuffled windows per chunk contiguously
-            chunk_order = rng.permutation(len(chunk_counts))
+            chunk_order = rng.permutation(active)
             indices: List[int] = []
             for ci in chunk_order:
                 k = per_chunk_k[ci]
