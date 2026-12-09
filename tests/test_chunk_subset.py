@@ -80,3 +80,19 @@ def test_val_chunk_subset_is_fixed_across_epochs():
         )
         assert len(vl0.dataset.chunk_paths) == 2
         assert vl0.dataset.chunk_paths == vl5.dataset.chunk_paths
+
+
+def test_metadata_scanned_once_across_rebuilds():
+    from unittest import mock
+    from src.models import sequence_dataset as sd
+    with tempfile.TemporaryDirectory() as d:
+        paths = _write_chunks(pathlib.Path(d), "memo")
+        sd._CHUNK_METADATA_MEMO.clear()
+        with mock.patch.object(sd._ChunkMetadata, "_load_metadata", autospec=True,
+                               side_effect=sd._ChunkMetadata._load_metadata) as load:
+            sd.StreamingMultiChunkDataset(paths, window_len=8, stride=1, cache_size=1)
+            first = load.call_count
+            sd.StreamingMultiChunkDataset(paths, window_len=8, stride=1, cache_size=1)
+            sd.StreamingMultiChunkDataset(paths, window_len=8, stride=1, cache_size=1)
+            assert first == len(paths), f"first build scanned {first} times"
+            assert load.call_count == first, "rebuilding datasets rescanned chunks"
