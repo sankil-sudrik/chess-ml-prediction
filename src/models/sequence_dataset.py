@@ -170,6 +170,21 @@ class _ChunkMetadata:
         return self._window_starts
 
 
+# Process-wide memo: scanning a chunk's metadata decompresses game_ids and plies,
+# which is slow. Datasets are rebuilt every epoch, so reuse one scan per chunk.
+_CHUNK_METADATA_MEMO: Dict[tuple, "_ChunkMetadata"] = {}
+
+
+def _get_chunk_metadata(path: pathlib.Path, window_len: int, stride: int) -> "_ChunkMetadata":
+    path = pathlib.Path(path)
+    key = (str(path), path.stat().st_mtime_ns, int(window_len), int(stride))
+    meta = _CHUNK_METADATA_MEMO.get(key)
+    if meta is None:
+        meta = _ChunkMetadata(path, window_len, stride)
+        _CHUNK_METADATA_MEMO[key] = meta
+    return meta
+
+
 class _ChunkCache:
     """Thread-safe LRU cache for chunk data with bounded size.
 
@@ -304,7 +319,7 @@ class StreamingMultiChunkDataset(Dataset):
         for path in self.chunk_paths:
             if not path.is_file():
                 raise FileNotFoundError(f"Chunk not found: {path}")
-            metadata = _ChunkMetadata(path, self.window_len, self.stride)
+            metadata = _get_chunk_metadata(path, self.window_len, self.stride)
             self._chunk_metadata.append(metadata)
             self._chunk_window_counts.append(metadata.num_windows)
             self._total_windows += metadata.num_windows
@@ -592,7 +607,7 @@ class StreamingMultiChunkDatasetVal(Dataset):
         for path in self.chunk_paths:
             if not path.is_file():
                 raise FileNotFoundError(f"Chunk not found: {path}")
-            metadata = _ChunkMetadata(path, self.window_len, self.stride)
+            metadata = _get_chunk_metadata(path, self.window_len, self.stride)
             self._chunk_metadata.append(metadata)
             self._chunk_window_counts.append(metadata.num_windows)
             self._chunk_offsets.append(offset)
