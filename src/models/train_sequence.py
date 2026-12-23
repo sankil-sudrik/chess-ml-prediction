@@ -491,6 +491,7 @@ def main() -> None:
     parser.add_argument("--cache_size", type=int, default=2, help="Number of chunks to keep in cache simultaneously")
     parser.add_argument("--num_workers", type=int, default=0, help="DataLoader workers (0 for single-threaded)")
     parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume from")
+    parser.add_argument("--init_weights", type=str, default=None, help="Path to checkpoint to initialize weights from (strict=False, move_head.* allowed to be missing)")
     parser.add_argument("--report_gpu_every", type=int, default=1, help="Report GPU memory/utilization every N epochs")
     parser.add_argument("--multi_task_lambda", type=float, default=0.5, help="Weight for move loss in combined loss (0 = outcome only)")
     parser.add_argument("--force_gpu", action="store_true", help="Fail if GPU not available instead of falling back to CPU")
@@ -566,6 +567,30 @@ def main() -> None:
     )
 
     model = SequenceOutcomeModel().to(device)
+
+    # Initialize weights from checkpoint if provided
+    if args.init_weights:
+        init_path = pathlib.Path(args.init_weights)
+        if not init_path.exists():
+            raise FileNotFoundError(f"--init_weights checkpoint not found: {init_path}")
+        if args.resume:
+            raise ValueError("Cannot use --init_weights and --resume together")
+        print(f"Initializing weights from checkpoint: {init_path}")
+        checkpoint = torch.load(init_path, map_location=device)
+        state_dict = checkpoint["model_state_dict"]
+        model_keys = set(model.state_dict().keys())
+        ckpt_keys = set(state_dict.keys())
+        unexpected = ckpt_keys - model_keys
+        if unexpected:
+            raise ValueError(f"Unexpected keys in checkpoint: {sorted(unexpected)}")
+        missing = model_keys - ckpt_keys
+        allowed_missing = {k for k in missing if k.startswith("move_head.")}
+        disallowed_missing = missing - allowed_missing
+        if disallowed_missing:
+            raise ValueError(f"Missing keys (not move_head.*): {sorted(disallowed_missing)}")
+        model.load_state_dict(state_dict, strict=False)
+        print(f"  Loaded {len(ckpt_keys)} weights, {len(missing)} missing (allowed: move_head.*)")
+
     criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
     criterion_move = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
