@@ -22,11 +22,105 @@ Key design points
 
 from __future__ import annotations
 
+from typing import List, Tuple
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import chess
 from src.data.board_encoder import decode_move, NUM_MOVE_ACTIONS
+
+
+class _ResidualBlock(nn.Module):
+    """Two 3x3 convolutions with a skip connection; keeps the 8x8 layout."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv2d(channels, channels, 3, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(channels)
+        self.conv2 = nn.Conv2d(channels, channels, 3, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = F.relu(self.bn1(self.conv1(x)))
+        return F.relu(x + self.bn2(self.conv2(y)))
+
+
+class SpatialBranch(nn.Module):
+    """Extra branch that knows which square every piece stands on.
+
+    The original stem averages the whole board, which discards piece locations.
+    This branch reads the last two boards of the window, never averages over
+    squares, and returns corrections that are added to the original logits.
+
+    The last layer of each output starts at zero, so a freshly added branch
+    leaves the predictions of already trained weights unchanged.
+    """
+
+    # current + previous board, then mover Elo, opponent Elo, Elo difference
+    IN_CHANNELS = 18 * 2 + 3
+
+    def __init__(self, channels: int = 96, blocks: int = 6, move_dim: int = 64, dropout: float = 0.3) -> None:
+        super().__init__()
+        self.input = nn.Sequential(
+            nn.Conv2d(self.IN_CHANNELS, channels, 3, padding=1, bias=False),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(inplace=True),
+        )
+        self.blocks = nn.Sequential(*[_ResidualBlock(channels) for _ in range(blocks)])
+        # Outcome: 8 channels on each of the 64 squares
+        self.outcome = nn.Sequential(
+            nn.Conv2d(channels, 8, 1),
+            nn.ReLU(inplace=True),
+            nn.Flatten(),
+            nn.Linear(8 * 64, 128),
+            nn.ReLU(inplace=True),
+            nn.Dropout(p=dropout),
+            nn.Linear(128, 3),
+        )
+        # Move: score(from, to) = <from-square vector, to-square vector>
+        self.move_from = nn.Conv2d(channels, move_dim, 1)
+        self.move_to = nn.Conv2d(channels, move_dim, 1)
+        # Promotions: 4 pieces x 3 directions, read from the pawn's square
+        self.promotion = nn.Conv2d(channels, 12, 1)
+        self.move_scale = move_dim ** -0.5
+
+        for layer in (self.outcome[-1], self.move_to, self.promotion):
+            nn.init.zeros_(layer.weight)
+            nn.init.zeros_(layer.bias)
+
+    def _move_logits(self, feat: torch.Tensor, white_to_move: torch.Tensor) -> torch.Tensor:
+        """Score all 4192 actions in the order used by ``encode_move``."""
+        # Tensor row 0 is rank 8, but square 0 is a1: flip rows before flattening.
+        q = self.move_from(feat).flip(2).flatten(2)         # (B, D, 64)
+        k = self.move_to(feat).flip(2).flatten(2)           # (B, D, 64)
+        normal = torch.bmm(q.transpose(1, 2), k) * self.move_scale  # (B, from, to)
+
+        # White promotes from rank 7 (row 1), Black from rank 2 (row 6).
+        promo = self.promotion(feat)                        # (B, 12, 8, 8)
+        promo = torch.where(white_to_move.view(-1, 1, 1), promo[:, :, 1], promo[:, :, 6])
+        # action = 4096 + piece * 24 + file * 3 + direction
+        promo = promo.view(-1, 4, 3, 8).permute(0, 1, 3, 2)
+        return torch.cat([normal.flatten(1), promo.flatten(1)], dim=1)
+
+    def forward(
+        self, positions: torch.Tensor, white_elo: torch.Tensor, black_elo: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        current = positions[:, -1]
+        previous = positions[:, -2] if positions.size(1) > 1 else current
+        boards = torch.cat([current, previous], dim=-1).permute(0, 3, 1, 2).float()
+
+        white_to_move = current[:, 0, 0, 12] > 0
+        white, black = white_elo.float(), black_elo.float()
+        mover = torch.where(white_to_move, white, black)
+        opponent = torch.where(white_to_move, black, white)
+        elo = torch.stack(
+            [(mover - 1500) / 500, (opponent - 1500) / 500, (mover - opponent) / 400], dim=1
+        )
+        elo = elo[:, :, None, None].expand(-1, -1, 8, 8)
+
+        feat = self.blocks(self.input(torch.cat([boards, elo], dim=1)))
+        return self.outcome(feat), self._move_logits(feat, white_to_move)
 
 
 class SequenceOutcomeModel(nn.Module):
@@ -46,6 +140,8 @@ class SequenceOutcomeModel(nn.Module):
         Elo values are divided by this constant to keep them in a small range.
     num_move_actions: int, default 4192
         Number of discrete move action classes (standard + promotion moves).
+    spatial_branch: bool, default False
+        Add ``SpatialBranch``, which keeps piece locations, to both outputs.
     """
 
     def __init__(
@@ -56,6 +152,7 @@ class SequenceOutcomeModel(nn.Module):
         dropout: float = 0.3,
         rating_scale: float = 1000.0,
         num_move_actions: int = 4192,
+        spatial_branch: bool = False,
     ) -> None:
         super().__init__()
         # ---- CNN stem (identical to a single ConvBlock without residual) ----
@@ -86,6 +183,7 @@ class SequenceOutcomeModel(nn.Module):
         )
         self.rating_scale = rating_scale
         self.num_move_actions = num_move_actions
+        self.spatial = SpatialBranch(dropout=dropout) if spatial_branch else None
 
     # ---------------------------------------------------------------------
     def _embed_positions(self, positions: torch.Tensor) -> torch.Tensor:
@@ -129,6 +227,10 @@ class SequenceOutcomeModel(nn.Module):
         out = torch.cat([hidden, ratings], dim=1)           # (B, gru_hidden+2)
         logits_outcome = self.head(out)                     # (B, 3)
         logits_move = self.move_head(out)                   # (B, num_move_actions)
+        if self.spatial is not None:
+            extra_outcome, extra_move = self.spatial(positions, white_elo, black_elo)
+            logits_outcome = logits_outcome + extra_outcome
+            logits_move = logits_move + extra_move
         return logits_outcome, logits_move
 
     def predict_next_move(

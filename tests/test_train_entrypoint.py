@@ -269,6 +269,41 @@ class TestTrainEntrypoint(unittest.TestCase):
 
         self.assertTrue((out_dir2 / "best_checkpoint.pt").is_file())
 
+    def test_spatial_branch_warm_starts_from_old_checkpoint_and_resumes(self):
+        """An old checkpoint loads into the new model, which can then resume."""
+        import torch
+        ckpt_path = self.temp_dir / "old_checkpoint.pt"
+        torch.save({
+            "model_state_dict": SequenceOutcomeModel().state_dict(),
+            "epoch": 0,
+            "best_val_loss": float("inf"),
+        }, ckpt_path)
+
+        def run(out_dir, epochs, *extra):
+            argv = [
+                "train_sequence.py",
+                "--train_npz", str(self.train_manifest),
+                "--val_npz", str(self.val_manifest),
+                "--output_dir", str(out_dir),
+                "--epochs", str(epochs),
+                "--batch_size", "4",
+                "--window_len", "4",
+                "--stride", "2",
+                "--device", "cpu",
+                "--precision", "fp32",
+                "--spatial_branch", *extra,
+            ]
+            with mock.patch.object(sys, "argv", argv):
+                train_main()
+
+        out = self.temp_dir / "run_spatial"
+        run(out, 1, "--init_weights", str(ckpt_path))
+        saved = torch.load(out / "best_checkpoint.pt")
+        self.assertTrue(saved["config"]["spatial_branch"])
+        self.assertTrue(any(k.startswith("spatial.") for k in saved["model_state_dict"]))
+        run(out, 2, "--resume", str(out / "latest_checkpoint.pt"))
+        self.assertEqual(torch.load(out / "latest_checkpoint.pt")["epoch"], 2)
+
     def test_init_weights_and_resume_mutually_exclusive(self):
         """--init_weights and --resume cannot be used together."""
         self._run_main()

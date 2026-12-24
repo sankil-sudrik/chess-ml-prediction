@@ -491,7 +491,8 @@ def main() -> None:
     parser.add_argument("--cache_size", type=int, default=2, help="Number of chunks to keep in cache simultaneously")
     parser.add_argument("--num_workers", type=int, default=0, help="DataLoader workers (0 for single-threaded)")
     parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume from")
-    parser.add_argument("--init_weights", type=str, default=None, help="Path to checkpoint to initialize weights from (strict=False, move_head.* allowed to be missing)")
+    parser.add_argument("--init_weights", type=str, default=None, help="Path to checkpoint to initialize weights from (strict=False, move_head.* and spatial.* allowed to be missing)")
+    parser.add_argument("--spatial_branch", action="store_true", help="Add the branch that keeps piece locations (off = original model)")
     parser.add_argument("--report_gpu_every", type=int, default=1, help="Report GPU memory/utilization every N epochs")
     parser.add_argument("--multi_task_lambda", type=float, default=0.5, help="Weight for move loss in combined loss (0 = outcome only)")
     parser.add_argument("--force_gpu", action="store_true", help="Fail if GPU not available instead of falling back to CPU")
@@ -566,7 +567,7 @@ def main() -> None:
         val_num_chunks=(args.val_num_chunks or None),
     )
 
-    model = SequenceOutcomeModel().to(device)
+    model = SequenceOutcomeModel(spatial_branch=args.spatial_branch).to(device)
 
     # Initialize weights from checkpoint if provided
     if args.init_weights:
@@ -584,12 +585,12 @@ def main() -> None:
         if unexpected:
             raise ValueError(f"Unexpected keys in checkpoint: {sorted(unexpected)}")
         missing = model_keys - ckpt_keys
-        allowed_missing = {k for k in missing if k.startswith("move_head.")}
+        allowed_missing = {k for k in missing if k.startswith(("move_head.", "spatial."))}
         disallowed_missing = missing - allowed_missing
         if disallowed_missing:
-            raise ValueError(f"Missing keys (not move_head.*): {sorted(disallowed_missing)}")
+            raise ValueError(f"Missing keys (not move_head.* or spatial.*): {sorted(disallowed_missing)}")
         model.load_state_dict(state_dict, strict=False)
-        print(f"  Loaded {len(ckpt_keys)} weights, {len(missing)} missing (allowed: move_head.*)")
+        print(f"  Loaded {len(ckpt_keys)} weights, {len(missing)} missing (allowed: move_head.*, spatial.*)")
 
     criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
     criterion_move = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
@@ -621,6 +622,7 @@ def main() -> None:
         "cache_size": args.cache_size,
         "num_workers": args.num_workers,
         "multi_task_lambda": args.multi_task_lambda,
+        "spatial_branch": args.spatial_branch,
     }
 
     if args.resume:
@@ -810,6 +812,7 @@ def main() -> None:
                     "cache_size": args.cache_size,
                     "num_workers": args.num_workers,
                     "multi_task_lambda": args.multi_task_lambda,
+                    "spatial_branch": args.spatial_branch,
                 }
                 save_checkpoint(ckpt_path, model, optimizer, epoch, best_val_loss, config)
                 print(f"  ✓ Checkpoint saved (val_combined_loss: {best_val_loss:.4f})")
@@ -835,6 +838,7 @@ def main() -> None:
                 "cache_size": args.cache_size,
                 "num_workers": args.num_workers,
                 "multi_task_lambda": args.multi_task_lambda,
+                "spatial_branch": args.spatial_branch,
             }
             save_checkpoint(latest_ckpt, model, optimizer, epoch, best_val_loss, config)
 
@@ -889,6 +893,7 @@ def main() -> None:
             "cache_size": args.cache_size,
             "num_workers": args.num_workers,
             "multi_task_lambda": args.multi_task_lambda,
+            "spatial_branch": args.spatial_branch,
         }
         save_checkpoint(latest_ckpt, model, optimizer, epoch, best_val_loss, config)
         print("Latest checkpoint saved. Resume with --resume", latest_ckpt)
@@ -912,6 +917,7 @@ def main() -> None:
             "cache_size": args.cache_size,
             "num_workers": args.num_workers,
             "multi_task_lambda": args.multi_task_lambda,
+            "spatial_branch": args.spatial_branch,
         }
         save_checkpoint(latest_ckpt, model, optimizer, epoch, best_val_loss, config)
         raise
@@ -944,6 +950,7 @@ def main() -> None:
         "cache_size": args.cache_size,
         "num_workers": args.num_workers,
         "multi_task_lambda": args.multi_task_lambda,
+        "spatial_branch": args.spatial_branch,
         "precision": precision,
         "best_val_loss": best_val_loss,
         "final_epoch": epoch,
