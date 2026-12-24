@@ -274,9 +274,9 @@ def evaluate(
 
     # Move metrics
     move_metrics: Dict[str, Any] = {
-        "move_top1_accuracy": float(np.mean(move_correct_top1)) if move_total_valid > 0 else float("nan"),
-        "move_top3_accuracy": float(np.mean(move_correct_top3)) if move_total_valid > 0 else float("nan"),
-        "move_top5_accuracy": float(np.mean(move_correct_top5)) if move_total_valid > 0 else float("nan"),
+        "move_top1_accuracy": sum(move_correct_top1) / move_total_valid if move_total_valid > 0 else float("nan"),
+        "move_top3_accuracy": sum(move_correct_top3) / move_total_valid if move_total_valid > 0 else float("nan"),
+        "move_top5_accuracy": sum(move_correct_top5) / move_total_valid if move_total_valid > 0 else float("nan"),
         "move_valid_count": move_total_valid,
     }
 
