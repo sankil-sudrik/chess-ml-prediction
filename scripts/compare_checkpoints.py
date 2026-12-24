@@ -30,9 +30,9 @@ ELO_BINS = [("mover <1200", 0, 1199), ("mover 1200-1599", 1200, 1599),
 
 
 def load_model(path: str, device: torch.device) -> SequenceOutcomeModel:
-    """Load a checkpoint, detecting whether it has the spatial branch."""
+    """Load a checkpoint, detecting whether it has a spatial branch and its size."""
     state = torch.load(path, map_location=device)["model_state_dict"]
-    model = SequenceOutcomeModel(spatial_branch=any(k.startswith("spatial.") for k in state))
+    model = SequenceOutcomeModel.for_state_dict(state)
     missing, unexpected = model.load_state_dict(state, strict=False)
     if unexpected or any(not k.startswith("move_head.") for k in missing):
         raise ValueError(f"{path}: missing {missing}, unexpected {unexpected}")

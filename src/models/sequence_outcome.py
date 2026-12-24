@@ -22,7 +22,7 @@ Key design points
 
 from __future__ import annotations
 
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 import torch
 import torch.nn as nn
@@ -60,7 +60,7 @@ class SpatialBranch(nn.Module):
     # current + previous board, then mover Elo, opponent Elo, Elo difference
     IN_CHANNELS = 18 * 2 + 3
 
-    def __init__(self, channels: int = 96, blocks: int = 6, move_dim: int = 64, dropout: float = 0.3) -> None:
+    def __init__(self, channels: int = 32, blocks: int = 3, move_dim: int = 64, dropout: float = 0.3) -> None:
         super().__init__()
         self.input = nn.Sequential(
             nn.Conv2d(self.IN_CHANNELS, channels, 3, padding=1, bias=False),
@@ -142,6 +142,8 @@ class SequenceOutcomeModel(nn.Module):
         Number of discrete move action classes (standard + promotion moves).
     spatial_branch: bool, default False
         Add ``SpatialBranch``, which keeps piece locations, to both outputs.
+    spatial_channels, spatial_blocks: int, default 32 and 3
+        Size of the spatial branch. Three blocks already see the whole board.
     """
 
     def __init__(
@@ -153,6 +155,8 @@ class SequenceOutcomeModel(nn.Module):
         rating_scale: float = 1000.0,
         num_move_actions: int = 4192,
         spatial_branch: bool = False,
+        spatial_channels: int = 32,
+        spatial_blocks: int = 3,
     ) -> None:
         super().__init__()
         # ---- CNN stem (identical to a single ConvBlock without residual) ----
@@ -183,7 +187,18 @@ class SequenceOutcomeModel(nn.Module):
         )
         self.rating_scale = rating_scale
         self.num_move_actions = num_move_actions
-        self.spatial = SpatialBranch(dropout=dropout) if spatial_branch else None
+        self.spatial = (
+            SpatialBranch(spatial_channels, spatial_blocks, dropout=dropout) if spatial_branch else None
+        )
+
+    @classmethod
+    def for_state_dict(cls, state: Dict[str, torch.Tensor]) -> "SequenceOutcomeModel":
+        """Build an untrained model whose spatial branch matches saved weights."""
+        first = state.get("spatial.input.0.weight")
+        if first is None:
+            return cls()
+        blocks = sum(k.startswith("spatial.blocks.") and k.endswith(".conv1.weight") for k in state)
+        return cls(spatial_branch=True, spatial_channels=first.shape[0], spatial_blocks=blocks)
 
     # ---------------------------------------------------------------------
     def _embed_positions(self, positions: torch.Tensor) -> torch.Tensor:

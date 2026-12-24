@@ -112,3 +112,20 @@ def test_single_board_window():
     model = SequenceOutcomeModel(spatial_branch=True).eval()
     outcome, move = model(*_inputs(chess.STARTING_FEN, seq_len=1))
     assert outcome.shape == (1, 3) and move.shape == (1, 4192)
+
+
+@pytest.mark.parametrize("size", [None, (32, 3), (96, 6)])
+def test_model_size_is_read_from_saved_weights(size):
+    """Checkpoints of any branch size, or without the branch, load back exactly."""
+    kwargs = {} if size is None else dict(
+        spatial_branch=True, spatial_channels=size[0], spatial_blocks=size[1])
+    saved = SequenceOutcomeModel(**kwargs).state_dict()
+    SequenceOutcomeModel.for_state_dict(saved).load_state_dict(saved)  # strict
+
+
+def test_far_apart_squares_can_influence_each_other():
+    """With the default size, a1 can affect the features of h8."""
+    branch = SpatialBranch().eval()
+    x = torch.randn(1, branch.IN_CHANNELS, 8, 8, requires_grad=True)
+    branch.blocks(branch.input(x))[0, :, 0, 7].sum().backward()
+    assert x.grad[0, :, 7, 0].abs().sum() > 0

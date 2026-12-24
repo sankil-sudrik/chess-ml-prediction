@@ -493,6 +493,8 @@ def main() -> None:
     parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume from")
     parser.add_argument("--init_weights", type=str, default=None, help="Path to checkpoint to initialize weights from (strict=False, move_head.* and spatial.* allowed to be missing)")
     parser.add_argument("--spatial_branch", action="store_true", help="Add the branch that keeps piece locations (off = original model)")
+    parser.add_argument("--spatial_channels", type=int, default=32, help="Width of the spatial branch")
+    parser.add_argument("--spatial_blocks", type=int, default=3, help="Residual blocks in the spatial branch")
     parser.add_argument("--report_gpu_every", type=int, default=1, help="Report GPU memory/utilization every N epochs")
     parser.add_argument("--multi_task_lambda", type=float, default=0.5, help="Weight for move loss in combined loss (0 = outcome only)")
     parser.add_argument("--force_gpu", action="store_true", help="Fail if GPU not available instead of falling back to CPU")
@@ -567,7 +569,12 @@ def main() -> None:
         val_num_chunks=(args.val_num_chunks or None),
     )
 
-    model = SequenceOutcomeModel(spatial_branch=args.spatial_branch).to(device)
+    model = SequenceOutcomeModel(
+        spatial_branch=args.spatial_branch,
+        spatial_channels=args.spatial_channels,
+        spatial_blocks=args.spatial_blocks,
+    ).to(device)
+    print(f"Model weights: {sum(p.numel() for p in model.parameters()):,}")
 
     # Initialize weights from checkpoint if provided
     if args.init_weights:
@@ -623,6 +630,8 @@ def main() -> None:
         "num_workers": args.num_workers,
         "multi_task_lambda": args.multi_task_lambda,
         "spatial_branch": args.spatial_branch,
+        "spatial_channels": args.spatial_channels,
+        "spatial_blocks": args.spatial_blocks,
     }
 
     if args.resume:
@@ -813,6 +822,8 @@ def main() -> None:
                     "num_workers": args.num_workers,
                     "multi_task_lambda": args.multi_task_lambda,
                     "spatial_branch": args.spatial_branch,
+                    "spatial_channels": args.spatial_channels,
+                    "spatial_blocks": args.spatial_blocks,
                 }
                 save_checkpoint(ckpt_path, model, optimizer, epoch, best_val_loss, config)
                 print(f"  ✓ Checkpoint saved (val_combined_loss: {best_val_loss:.4f})")
@@ -839,6 +850,8 @@ def main() -> None:
                 "num_workers": args.num_workers,
                 "multi_task_lambda": args.multi_task_lambda,
                 "spatial_branch": args.spatial_branch,
+                "spatial_channels": args.spatial_channels,
+                "spatial_blocks": args.spatial_blocks,
             }
             save_checkpoint(latest_ckpt, model, optimizer, epoch, best_val_loss, config)
 
@@ -894,6 +907,8 @@ def main() -> None:
             "num_workers": args.num_workers,
             "multi_task_lambda": args.multi_task_lambda,
             "spatial_branch": args.spatial_branch,
+            "spatial_channels": args.spatial_channels,
+            "spatial_blocks": args.spatial_blocks,
         }
         save_checkpoint(latest_ckpt, model, optimizer, epoch, best_val_loss, config)
         print("Latest checkpoint saved. Resume with --resume", latest_ckpt)
@@ -918,6 +933,8 @@ def main() -> None:
             "num_workers": args.num_workers,
             "multi_task_lambda": args.multi_task_lambda,
             "spatial_branch": args.spatial_branch,
+            "spatial_channels": args.spatial_channels,
+            "spatial_blocks": args.spatial_blocks,
         }
         save_checkpoint(latest_ckpt, model, optimizer, epoch, best_val_loss, config)
         raise
@@ -951,6 +968,8 @@ def main() -> None:
         "num_workers": args.num_workers,
         "multi_task_lambda": args.multi_task_lambda,
         "spatial_branch": args.spatial_branch,
+        "spatial_channels": args.spatial_channels,
+        "spatial_blocks": args.spatial_blocks,
         "precision": precision,
         "best_val_loss": best_val_loss,
         "final_epoch": epoch,
