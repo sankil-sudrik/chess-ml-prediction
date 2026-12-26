@@ -1,0 +1,16 @@
+100000 positions, 98298 with a known next move
+                                    higher rating       elosight
+outcome accuracy                            54.63          63.59
+  ply<=20                                   56.38          58.18
+  ply 21-60                                 56.13          64.16
+  ply>60                                    49.89          67.35
+draw recall                                     -           5.88
+outcome log loss                                -         0.7651
+move top-1                                      -          46.75
+move top-5                                      -          84.52
+move top-1 (legal only)                         -          46.95
+move top-5 (legal only)                         -          85.03
+  top-1 legal, mover <1200                      -          44.65
+  top-1 legal, mover 1200-1599                  -          47.24
+  top-1 legal, mover 1600-1999                  -          47.33
+  top-1 legal, mover 2000+                      -          46.34

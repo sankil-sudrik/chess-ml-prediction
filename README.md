@@ -76,7 +76,7 @@ Code: `src/models/sequence_outcome.py`
 - Positions are stored in 215 compressed files per split and streamed, so training fits in Kaggle's memory.
 - The next move is derived from consecutive positions.
 
-The dataset and trained weights are not stored in this repository.
+The final weights are in `models/elosight.pt` (6 MB). The dataset is too large for this repository.
 
 ## Setup and tests
 
@@ -131,7 +131,7 @@ import chess, numpy as np, torch
 from src.data.board_encoder import board_to_tensor
 from src.models.sequence_outcome import SequenceOutcomeModel
 
-state = torch.load("best_checkpoint.pt", map_location="cpu")["model_state_dict"]
+state = torch.load("models/elosight.pt", map_location="cpu")["model_state_dict"]
 model = SequenceOutcomeModel.for_state_dict(state)
 model.load_state_dict(state)
 model.eval()
@@ -171,6 +171,8 @@ src/data/        PGN and CSV loading, board and move encoding, dataset building
 src/models/      models, streaming dataset, training scripts
 scripts/         model comparison, simple baselines, data audit
 tests/           unit and smoke tests
+models/          final EloSight weights
+results/         final test score, validation comparisons, training history
 experiments/     experiment log
-notebooks/       notebook for the early single-position CNN
+notebooks/       Kaggle notebooks (start with project_journey.ipynb)
 ```

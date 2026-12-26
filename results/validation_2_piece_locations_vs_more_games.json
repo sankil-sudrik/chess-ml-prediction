@@ -1,0 +1,44 @@
+{
+  "positions": 20000,
+  "valid_moves": 19681,
+  "models": {
+    "higher rating": {
+      "outcome accuracy": 55.02,
+      "  ply<=20": 56.42,
+      "  ply 21-60": 56.62,
+      "  ply>60": 50.4
+    },
+    "before": {
+      "outcome accuracy": 62.12,
+      "  ply<=20": 58.7,
+      "  ply 21-60": 61.83,
+      "  ply>60": 65.94,
+      "draw recall": 6.2,
+      "outcome log loss": 0.78,
+      "move top-1": 36.52,
+      "move top-5": 73.44,
+      "move top-1 (legal only)": 37.9,
+      "move top-5 (legal only)": 75.25,
+      "  top-1 legal, mover <1200": 38.24,
+      "  top-1 legal, mover 1200-1599": 38.06,
+      "  top-1 legal, mover 1600-1999": 37.95,
+      "  top-1 legal, mover 2000+": 36.87
+    },
+    "after": {
+      "outcome accuracy": 61.79,
+      "  ply<=20": 56.72,
+      "  ply 21-60": 61.8,
+      "  ply>60": 66.54,
+      "draw recall": 3.87,
+      "outcome log loss": 0.7733,
+      "move top-1": 38.11,
+      "move top-5": 75.78,
+      "move top-1 (legal only)": 39.34,
+      "move top-5 (legal only)": 77.41,
+      "  top-1 legal, mover <1200": 39.7,
+      "  top-1 legal, mover 1200-1599": 39.56,
+      "  top-1 legal, mover 1600-1999": 39.39,
+      "  top-1 legal, mover 2000+": 38.13
+    }
+  }
+}
