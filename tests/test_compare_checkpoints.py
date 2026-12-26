@@ -38,16 +38,17 @@ def test_legal_mask_matches_python_chess():
         assert set(row.nonzero().flatten().tolist()) == {encode_move(m) for m in b.legal_moves}
 
 
-def _run(tmp_path, val):
+def _run(tmp_path, val, *extra, names=("old", "new")):
     ckpts = []
-    for name, spatial in (("old", False), ("new", True)):
+    for name in names:
+        spatial = name == "new"
         torch.manual_seed(0)
         torch.save({"model_state_dict": SequenceOutcomeModel(spatial_branch=spatial).state_dict()},
                    tmp_path / f"{name}.pt")
         ckpts.append(f"{name}={tmp_path / name}.pt")
     return subprocess.run(
         [sys.executable, str(SCRIPT), "--val_npz", str(val), "--checkpoints", *ckpts,
-         "--output", str(tmp_path / "out.json")],
+         "--output", str(tmp_path / "out.json"), *extra],
         capture_output=True, text=True, env={"PATH": "", "MOVE_CACHE_DIR": str(tmp_path / "mc")},
     )
 
@@ -69,3 +70,14 @@ def test_test_split_is_refused(tmp_path):
     _write_games(val, games=1)
     done = _run(tmp_path, val)
     assert done.returncode != 0 and "test split" in done.stderr
+
+
+def test_final_test_scores_one_model_on_test_files_only(tmp_path):
+    test, val = tmp_path / "test_positions.npz", tmp_path / "val_positions.npz"
+    _write_games(test)
+    _write_games(val, games=1)
+    done = _run(tmp_path, test, "--final_test", names=("new",))
+    assert done.returncode == 0, done.stderr
+    assert json.loads((tmp_path / "out.json").read_text())["positions"] == 4 * (30 - 8 + 1)
+    assert _run(tmp_path, test, "--final_test").returncode != 0  # two models
+    assert _run(tmp_path, val, "--final_test", names=("new",)).returncode != 0  # not test files

@@ -79,11 +79,18 @@ def main() -> None:
     ap.add_argument("--stride", type=int, default=1)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--batch_size", type=int, default=256)
+    ap.add_argument("--final_test", action="store_true",
+                    help="Score one finished model on the test split (use once, at the very end)")
     ap.add_argument("--output", help="Optional JSON file for the results")
     args = ap.parse_args()
 
     chunks = _load_chunk_paths(args.val_npz)
-    if any(p.name.startswith("test_") for p in chunks):
+    is_test = [p.name.startswith("test_") for p in chunks]
+    if args.final_test:
+        if not all(is_test) or len(args.checkpoints) != 1:
+            ap.error("--final_test needs test split files only and exactly one checkpoint")
+        print("FINAL TEST: one score for the finished model. Do not tune on this result.")
+    elif any(is_test):
         ap.error("test split files are not allowed here; use validation files")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     models = {n: load_model(p, device) for n, p in (c.split("=", 1) for c in args.checkpoints)}
