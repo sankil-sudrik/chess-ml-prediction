@@ -6,9 +6,14 @@ This directory tracks reproducible experiment runs, hyperparameter configuration
 
 ## Log Table
 
-| Run ID | Date | Purpose | Dataset Source / Splits | Model Architecture | Device | Best Val Metric | Notes / Status |
+| Run ID | Date | Purpose | Dataset Source / Splits | Model Architecture | Device | Validation | Notes / Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Run 0** | 2026-10-25 | Synthetic Pipeline Validation | Synthetic PGN (60 games: 46 train / 8 val / 6 test)<br>Positions: 460 train / 80 val / 60 test | None (No model trained) | CPU | N/A | Pipeline validation only; no model trained; no predictive accuracy measured. |
+| **Run 1** | N/A | First GRU, warm-started | chess-ml-chunks, 215 files per split | GRU (375203 weights) | Kaggle T4 | Combined loss 3.2914, result accuracy 61.82% | run_warm_20ep; move top-1 10.84% |
+| **Run 2** | N/A | Add piece-location branch | chess-ml-chunks, 215 files per split | GRU + spatial 32x3 (513114 weights) | Kaggle T4 | Combined loss 2.2090, result accuracy 62.12% | run_spatial_3ep; from run 1; 10 files per epoch; move top-1 36.52% |
+| **Run 3** | N/A | More games per epoch | chess-ml-chunks, 215 files per split | GRU + spatial 32x3 (513114 weights) | Kaggle T4 | Combined loss 2.1620, result accuracy 61.79% | run_spatial_40files; from run 2; 40 files per epoch; move top-1 38.11% |
+| **Run 4** | N/A | Lower learning rate | chess-ml-chunks, 215 files per split | GRU + spatial 32x3 (513114 weights) | Kaggle T4 | Combined loss 2.1074, result accuracy 63.54% | run_spatial_lowlr; from run 3; 60 files per epoch; move top-1 40.03% |
+| **Run 5** | N/A | Bigger branch (EloSight) | chess-ml-chunks, 215 files per split | GRU + spatial 96x6 (1487130 weights) | Kaggle T4 | Combined loss 1.9464, result accuracy 63.68% | run_big_a then run_big_b; from run 1; 60 then 61 files per epoch; move top-1 46.60%; final test on 100000 positions: result 63.59% and move top-1 46.75% |
 
 ---
 

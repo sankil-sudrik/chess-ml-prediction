@@ -1,153 +1,176 @@
-# Chess ML Predictor
+# EloSight: predicting human chess moves and results
 
-An incremental machine learning project to model chess outcomes, rating-conditioned player moves, and interactive gameplay.
+EloSight looks at the last 8 positions of a chess game and both players' ratings, and predicts:
 
----
+1. **The next move** a human is likely to play (4,192 possible move classes).
+2. **The result of the game**: White wins, draw, or Black wins.
 
-## Project Goals (Planned Roadmap)
+It is a small PyTorch model (1.49 million weights, CNN + GRU) trained on Kaggle GPUs. The training split holds about 187 million positions.
 
-1. **Position Evaluation:** Predict White win, draw, and Black win probabilities directly from board representations.
-2. **Move Prediction:** Predict likely legal moves conditioned on player rating tiers from historical rated games.
-3. **Playable Web Interface:** Deliver a responsive, two-player chess interface with live ML evaluations and move recommendations.
+## Final results
 
-> **Current Status:**
-> - Data pipeline (board tensor encoding, move action mapping, leakage-safe dataset splitting, NPZ/CSV serialization) is fully implemented and tested.
-> - Outcome model architecture (`ChessOutcomeCNN`), reproducible training pipeline (`src/models/train_outcome.py`), experiment logging, and a Kaggle GPU training notebook (`notebooks/kaggle_outcome_model_training.ipynb`) have been established and tested with synthetic fixtures.
->
-> **Important Note:** Real-dataset model training, baseline evaluation benchmarks, and web application development have **not** started yet. Run 0 recorded in `experiments/` is a synthetic pipeline validation run only, not a predictive accuracy result.
+Scored **once** on the untouched test split (100,000 positions), after all model choices were made on validation data.
 
----
+| | Test | Validation |
+|---|---|---|
+| Move: exact move predicted (top-1) | **46.8%** | 46.6% |
+| Move: played move in the top 5 | **84.5%** | 84.2% |
+| Result accuracy (win / draw / loss) | **63.6%** | 63.7% |
+| Result log loss (lower is better) | **0.765** | 0.761 |
 
-## Directory Structure
+With illegal moves removed, test move accuracy is 47.0% (top-1) and 85.0% (top 5).
+
+**Result accuracy by stage of the game (test)**
+
+| Half-moves played | "Higher rating wins" | EloSight |
+|---|---|---|
+| Up to 20 | 56.4% | **58.2%** |
+| 21 to 60 | 56.1% | **64.2%** |
+| More than 60 | 49.9% | **67.4%** |
+| All | 54.6% | **63.6%** |
+
+**Move accuracy by rating of the player to move (test, legal moves only)**
+
+| Below 1200 | 1200–1599 | 1600–1999 | 2000+ |
+|---|---|---|---|
+| 44.7% | 47.2% | 47.3% | 46.3% |
+
+## How the model got there
+
+All rows use the same 20,000 validation positions.
+
+| Model | Move top-1 | Result accuracy | Result log loss |
+|---|---|---|---|
+| Most common result | – | 47.6% | 0.888 |
+| Ratings only (logistic regression) | – | 55.5% | 0.852 |
+| Ratings + piece counts (boosted trees) | – | 62.3% | 0.779 |
+| First GRU, 20 epochs | 10.8% | 61.8% | 0.778 |
+| + piece locations (small branch) | 36.5% | 62.1% | 0.780 |
+| + more games per epoch (40 files instead of 10) | 38.1% | 61.8% | 0.773 |
+| + 10× lower learning rate, 60 files per epoch | 40.0% | 63.5% | 0.765 |
+| **EloSight** (bigger branch, same recipe) | **46.6%** | **63.7%** | **0.761** |
+
+What each step taught:
+
+- **The first model could not see where pieces stood.** It averaged the whole board after one convolution. Two positions with the same pieces, one with a queen that could be captured and one without, gave identical outputs. More data and more epochs could not fix that.
+- **Adding a branch that keeps all 64 squares** raised move accuracy from 10.8% to 36.5% in 3 epochs, but did not help result prediction.
+- **A simple baseline was needed to see the real problem.** Ratings plus piece counts scored as well as the neural network on results. The network was also seeing few different games: some epochs had about 39,000 games with 47 positions from each, and all positions of a game share one result.
+- **More games per epoch and a lower learning rate** made result prediction beat that baseline.
+- **A bigger branch** gave the last large gain on moves.
+
+## Model
+
+Code: `src/models/sequence_outcome.py`
+
+- **Input:** 8 positions as 8×8×18 boards (pieces, side to move, castling rights, en passant) and both ratings.
+- **Sequence part:** one convolution per board, then a GRU over the 8 positions.
+- **Spatial branch:** a residual CNN (96 channels, 6 blocks) over the current and previous board plus rating features seen from the player to move. It never averages over squares.
+- **Move output:** each from-square is scored against each to-square, with separate scores for promotions.
+- **Result output:** three classes.
+- The two parts are added together. The branch starts at zero, so it could be added to an already trained model without changing its predictions.
+
+## Data
+
+- Whole games are assigned to train / validation / test (80 / 10 / 10) by a hash of their moves, so positions from one game never end up in two splits.
+- Duplicate games, unfinished games and games without ratings are removed.
+- Positions are stored in 215 compressed files per split and streamed, so training fits in Kaggle's memory.
+- The next move is derived from consecutive positions.
+
+The dataset and trained weights are not stored in this repository.
+
+## Setup and tests
+
+```bash
+pip install -r requirements.txt psutil pytest
+python -m pytest tests
+```
+
+The 165 tests use small synthetic data. GPU tests need a GPU to be meaningful.
+
+## Training
+
+`train.json` and `val.json` are manifests of the form `{"chunks": ["path/to/train_positions.npz", ...]}`.
+
+Stage 1, normal learning rate:
+
+```bash
+python -m src.models.train_sequence --train_npz train.json --val_npz val.json \
+  --spatial_branch --spatial_channels 96 --spatial_blocks 6 \
+  --epochs 6 --lr 0.001 --train_sample_frac 0.01 --train_chunks_per_epoch 60 \
+  --val_max_windows 20000 --num_workers 2 --output_dir runs/stage1
+```
+
+Stage 2, 10× lower learning rate:
+
+```bash
+python -m src.models.train_sequence --train_npz train.json --val_npz val.json \
+  --spatial_branch --spatial_channels 96 --spatial_blocks 6 \
+  --init_weights runs/stage1/best_checkpoint.pt \
+  --epochs 3 --lr 0.0001 --train_sample_frac 0.01 --train_chunks_per_epoch 61 \
+  --val_max_windows 20000 --num_workers 2 --output_dir runs/stage2
+```
+
+For EloSight, stage 1 also started from the first GRU's weights (`--init_weights`). Both stages together took about 4 hours on a Kaggle T4.
+
+## Comparing models
+
+```bash
+python scripts/compare_checkpoints.py --val_npz val.json \
+  --checkpoints first=first.pt final=runs/stage2/best_checkpoint.pt
+python scripts/outcome_baselines.py --train_npz train.json --val_npz val.json
+```
+
+`compare_checkpoints.py` refuses test files unless `--final_test` is given, which allows exactly one finished model.
+
+## Using the model
+
+The window must end with the **current** position, and needs at least 8 positions.
+
+```python
+import chess, numpy as np, torch
+from src.data.board_encoder import board_to_tensor
+from src.models.sequence_outcome import SequenceOutcomeModel
+
+state = torch.load("best_checkpoint.pt", map_location="cpu")["model_state_dict"]
+model = SequenceOutcomeModel.for_state_dict(state)
+model.load_state_dict(state)
+model.eval()
+
+board = chess.Board()
+positions = [board_to_tensor(board)]
+for san in ["e4", "e5", "Nf3", "Nc6", "Bb5", "a6", "Ba4"]:
+    board.push_san(san)
+    positions.append(board_to_tensor(board))
+
+window = torch.from_numpy(np.stack(positions[-8:]))[None]
+white, black = torch.tensor([1500.0]), torch.tensor([1500.0])
+
+for move, prob in model.predict_next_move(window, white, black, board, top_k=5)[0]:
+    print(board.san(move), f"{prob:.0%}")
+
+with torch.no_grad():
+    black_win, draw, white_win = model(window, white, black)[0].softmax(1)[0].tolist()
+print(f"White {white_win:.0%}  Draw {draw:.0%}  Black {black_win:.0%}")
+```
+
+## Limitations
+
+- **Draws are rarely predicted:** only 5.9% of drawn games are caught on the test split.
+- **Result prediction has a ceiling.** Many games are decided by later mistakes that no position can show.
+- **It predicts human moves, not best moves.** It is not a chess engine.
+- **It does not know individual players,** only their ratings.
+- It needs 8 consecutive positions, so it cannot predict the first few moves of a game.
+- Clock times, the halfmove clock and repetition history are not part of the input.
+- Many choices were made on the same validation positions, which is why the test score is the number to quote.
+- The starting weights came from an earlier, smaller training run on separately prepared data. The overlap between that data and the test split was not measured.
+
+## Repository layout
 
 ```text
-chess-ml-predictor/
-├── .gitignore               # Windows, Python, dataset, and weight exclusions
-├── requirements.txt         # Pinned reproducible dependencies
-├── verify_env.py            # Environment & dependency sanity checker
-├── data/                    # (Ignored in Git) Local dataset storage
-│   ├── raw/                 # Local raw PGN files / downloads
-│   └── processed/           # Processed NPZ position tensors & CSV move datasets
-├── experiments/             # Experiment logs, configs, and training curves
-│   ├── README.md            # Experiment log details and Run 0 record
-│   └── experiment_log.csv   # Structured tabular log of training runs
-├── notebooks/               # Exploratory notebooks & GPU training guides
-│   └── kaggle_outcome_model_training.ipynb # Kaggle GPU training notebook
-├── src/
-│   ├── __init__.py
-│   ├── data/
-│   │   ├── __init__.py
-│   │   ├── inspect_pgn.py   # CLI tool to inspect and validate PGN headers & moves
-│   │   ├── board_encoder.py # 8x8x18 uint8 tensor & 4192 promotion-aware move encoder
-│   │   └── build_dataset.py # Game filter, move deduplication, split & serialization CLI
-│   └── models/
-│       ├── __init__.py
-│       ├── outcome_model.py # ChessOutcomeCNN PyTorch neural network
-│       └── train_outcome.py # Reproducible training script with validation tracking
-└── tests/
-    ├── __init__.py
-    ├── test_inspect_pgn.py  # Tests for PGN inspector tool
-    ├── test_board_encoder.py# Tests for 8x8x18 tensor & move action reversible mappings
-    ├── test_build_dataset.py# Tests for deduplication, ratings, labels, splits & serialization
-    └── test_outcome_model.py# Tests for CNN shapes, probabilities, dataset loading & test isolation
+src/data/        PGN and CSV loading, board and move encoding, dataset building
+src/models/      models, streaming dataset, training scripts
+scripts/         model comparison, simple baselines, data audit
+tests/           unit and smoke tests
+experiments/     experiment log
+notebooks/       notebook for the early single-position CNN
 ```
-
----
-
-## Data Pipeline Architecture
-
-### 1. Board Tensor Representation (`src/data/board_encoder.py`)
-Converts a `chess.Board` into an **8×8×18 `uint8` NumPy tensor**:
-* **Channels 0–5:** White pieces (Pawn, Knight, Bishop, Rook, Queen, King)
-* **Channels 6–11:** Black pieces (Pawn, Knight, Bishop, Rook, Queen, King)
-* **Channel 12:** Active player side to move (all `1`s for White, all `0`s for Black)
-* **Channels 13–16:** Castling rights (White kingside, White queenside, Black kingside, Black queenside)
-* **Channel 17:** En-passant target square coordinate (set to `1` at the eligible target square)
-
-### 2. Promotion-Aware Move Encoding
-Standard non-promotion moves occupy indices `0..4095` (`from_square * 64 + to_square`). All four promotion choices (Queen, Knight, Bishop, Rook) are assigned dedicated, non-overlapping action indices in `4096..4191` (24 possible promotion trajectories per piece type):
-* `4096..4119`: Queen promotions
-* `4120..4143`: Knight promotions
-* `4144..4167`: Bishop promotions
-* `4168..4191`: Rook promotions
-
-This structure guarantees 100% reversible, collision-free move encoding for every legal chess move.
-
-### 3. Leakage-Safe Whole-Game Partitioning (`src/data/build_dataset.py`)
-* **Deduplication:** Computes canonical SHA-256 fingerprints across normalized UCI move sequences to remove duplicate game records prior to splitting.
-* **Game Filtering:** Discards unfinished games (`*`), missing/invalid ratings (`?`, `-`, non-positive), syntax errors, and short games (< `min_plies`).
-* **Deterministic Splitting:** Splits **whole games** deterministically (target: 80% train, 10% val, 10% test) using MD5 hashing of the move fingerprint.
-* **Zero Leakage:** Positions from the same game will never appear across multiple splits.
-* **Small-Sample Behavior:** Because splitting is statistical and hash-based, very small samples (<10 games) may naturally leave minority splits (`val` or `test`) empty without corrupting hash determinism. For samples with $\ge 50$ distinct games, all three splits are reliably populated.
-* **Features Extracted:**
-  * **Position outcome evaluation:** Board tensor, turn, player ratings, and outcome label (`0` = Black win, `1` = Draw, `2` = White win).
-  * **Move prediction:** Moving player's rating immediately prior to the move, turn, FEN, and encoded move action ID.
-
----
-
-## Outcome Model Architecture (`src/models/outcome_model.py`)
-
-`ChessOutcomeCNN` is a compact residual convolutional neural network designed for predicting chess position outcomes:
-* **Input Shape:** `(Batch, 18, 8, 8)` float32 planar bitboards.
-* **Backbone:** Initial $3 \times 3$ convolution stem (64 filters) followed by 3 residual `ConvBlock` modules with batch normalization and ReLU activations.
-* **Value Head:** $1 \times 1$ convolution reducing features to 32 channels, flattened into a dense hidden layer (128 units, dropout $p=0.2$) and outputting 3 raw class logits:
-  * Class 0: Black win
-  * Class 1: Draw
-  * Class 2: White win
-* **Loss Function:** PyTorch `nn.CrossEntropyLoss` (multinomial logistic loss).
-* **Optimizer:** AdamW with configurable learning rate and weight decay.
-
----
-
-## Local & Kaggle Training Workflows
-
-### 1. Local Training Command
-Once preprocessed datasets are generated (`train_positions.npz` and `val_positions.npz`):
-
-```powershell
-.\.venv\Scripts\python.exe src/models/train_outcome.py `
-    --train-data data/processed/train_positions.npz `
-    --val-data data/processed/val_positions.npz `
-    --output-dir experiments/run_01_outcome_cnn `
-    --epochs 10 `
-    --batch-size 64 `
-    --lr 0.001 `
-    --seed 42
-```
-
-The script automatically selects GPU if CUDA is available, or falls back to CPU.
-Generated artifacts in the output directory:
-* `best_model.pt` — Best model checkpoint (saved on lowest validation loss).
-* `config.json` — Hyperparameters, seed, and data paths.
-* `metrics.csv` — Epoch-by-epoch loss, accuracy, and log loss.
-* `training_curve.png` — Plot of train vs. validation loss and accuracy.
-* `notes.md` — Execution narrative and timestamp.
-
-> **Strict Isolation Guarantee:** The training script never loads, references, or evaluates `test_positions.npz`.
-
-### 2. Kaggle GPU Training Workflow
-To train on Kaggle's free GPU accelerators (NVIDIA T4 x2 or P100):
-1. Open [`notebooks/kaggle_outcome_model_training.ipynb`](file:///c:/Users/Lenovo%207/Downloads/chess-ml-predictor/notebooks/kaggle_outcome_model_training.ipynb) on Kaggle.
-2. In notebook settings, enable **Accelerator -> GPU T4 x2** and **Internet -> On**.
-3. Upload your preprocessed `.npz` dataset as a Kaggle dataset (e.g. `chess-processed-dataset`).
-4. Run the notebook. It clones the GitHub repository, installs dependencies, runs the repository's `train_outcome.py` directly, and outputs plots and metric summaries.
-5. Download the output directory (`experiments/kaggle_outcome_cnn_run/`) and place the lightweight result files (`metrics.csv`, `config.json`, `notes.md`, `training_curve.png`) into `experiments/` in the local repository.
-
----
-
-## Running Tests
-
-All unit tests use self-contained, synthetic in-memory fixtures. No real datasets or external files are needed:
-
-```powershell
-.\.venv\Scripts\python.exe -m unittest discover -v
-```
-
----
-
-## Known Limitations & Design Assumptions
-
-* **Instantaneous Representation:** The 18-channel board tensor captures position, turn, castling rights, and en-passant square, but does not embed halfmove clock counts or threefold repetition histories.
-* **Rating Normalization:** Move prediction currently tracks raw player Elo (e.g. 1850). Before feeding to neural network embeddings, Elos should be normalized (e.g., standardized or bucketed into rating tiers).
-* **Storage & Memory Consciousness:** Using compressed NPZ archives keeps tensor storage compact without introducing extra heavy C-extension dependencies like PyArrow, making the pipeline easily portable across systems.
-* **Model Training Status:** The model architecture and training scripts are tested and verified on synthetic fixtures. No real-data training or model performance evaluation has been executed yet.
